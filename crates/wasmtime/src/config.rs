@@ -164,6 +164,7 @@ pub struct Config {
     collector: Collector,
     profiling_strategy: ProfilingStrategy,
     tunables: ConfigTunables,
+    fuel_checkpoint_interval: Option<u32>,
 
     #[cfg(feature = "cache")]
     pub(crate) cache: Option<Cache>,
@@ -271,6 +272,7 @@ impl Config {
     pub fn new() -> Self {
         let mut ret = Self {
             tunables: ConfigTunables::default(),
+            fuel_checkpoint_interval: None,
             #[cfg(any(feature = "cranelift", feature = "winch"))]
             compiler_config: Some(CompilerConfig::default()),
             target: None,
@@ -654,6 +656,34 @@ impl Config {
     /// This is only relevant when [`Config::consume_fuel`] is enabled.
     pub fn operator_cost(&mut self, cost: OperatorCost) -> &mut Self {
         self.tunables.operator_cost = Some(OperatorCostStrategy::table(cost));
+        self
+    }
+
+    /// Configures sparse fuel checkpoints in Cranelift-generated Wasm code.
+    ///
+    /// With `Some(k)`, the compiler places checks at loop headers, on call
+    /// and exception continuations, and within forward paths. Each forward
+    /// segment has room for at most `k - 1` flat charges plus one callee entry
+    /// charge. This measures charged Wasm work. Time spent in a native call,
+    /// bulk operation or garbage collection can vary independently.
+    ///
+    /// This profile requires [fuel consumption](Self::consume_fuel), an
+    /// interval in `2..=u32::MAX`,
+    /// and the default flat operator prices with all variable prices set to
+    /// zero. The profile selects these prices when no explicit table is set.
+    /// Core Wasm stack switching and guest debugging are unsupported. `None`
+    /// (the default) selects the ordinary checkpoint placement and cost
+    /// configuration.
+    ///
+    /// The engine checks the profile version and interval when loading code.
+    /// The segment bound assumes that each running continuation has the latest
+    /// Store balance. Wasm calls and the fuel slow path publish and reload it.
+    /// An arbitrary call hook or an async native resource operation can run
+    /// while generated code holds a local balance. Replacing fuel or running
+    /// another guest at such a point is outside this contract. A passing check
+    /// can leave charge unpublished when a later operator traps.
+    pub fn fuel_checkpoint_interval(&mut self, interval: Option<u32>) -> &mut Self {
+        self.fuel_checkpoint_interval = interval;
         self
     }
 
@@ -2731,6 +2761,41 @@ impl Config {
                 .is_some_and(|c| c.strategy == Some(Strategy::Winch));
         }
 
+        if let Some(interval) = self.fuel_checkpoint_interval {
+            ensure!(
+                interval >= 2,
+                "fuel checkpoint interval must be at least two"
+            );
+            ensure!(
+                tunables.consume_fuel,
+                "fuel checkpoints require fuel consumption"
+            );
+            ensure!(
+                !tunables.winch_callable,
+                "fuel checkpoints require Cranelift"
+            );
+            ensure!(
+                !features.stack_switching(),
+                "fuel checkpoints do not support core stack switching"
+            );
+            ensure!(
+                !tunables.debug_guest,
+                "fuel checkpoints do not support guest debugging"
+            );
+            let profile = OperatorCostStrategy::SparseV1 { interval };
+            if let OperatorCostStrategy::Table(cost) = &tunables.operator_cost {
+                let flat = OperatorCost {
+                    variable: profile.variable().clone(),
+                    ..OperatorCost::default()
+                };
+                ensure!(
+                    **cost == flat,
+                    "fuel checkpoints require the default flat operator costs and zero variable costs"
+                );
+            }
+            tunables.operator_cost = profile;
+        }
+
         tunables.collector = if features.gc_types() {
             #[cfg(feature = "gc")]
             {
@@ -3464,6 +3529,7 @@ impl fmt::Debug for Config {
             f.field("compiler_config", &self.compiler_config);
         }
 
+        f.field("fuel_checkpoint_interval", &self.fuel_checkpoint_interval);
         self.tunables.format(&mut f);
         f.finish()
     }

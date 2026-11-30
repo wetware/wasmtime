@@ -4641,6 +4641,8 @@ fn create_catch_block(
         builder.declare_value_needs_stack_map(exn_ref);
     }
 
+    environ.resume_catch_fuel(builder);
+
     // We encode tag indices from the module directly as Cranelift
     // `ExceptionTag`s. We will translate those to (instance,
     // defined-tag-index) pairs during the unwind walk -- necessarily

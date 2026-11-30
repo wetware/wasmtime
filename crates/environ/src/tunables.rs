@@ -525,6 +525,14 @@ pub enum OperatorCostStrategy {
     /// a few control flow operators.
     #[default]
     Default,
+
+    /// Default flat costs and sparse Cranelift checkpoints. The variant and
+    /// interval are part of both the compilation-cache key and the serialized
+    /// artifact compatibility check. Add a new variant if the contract changes.
+    SparseV1 {
+        /// Maximum charged segment, including a callee's synthetic entry cost.
+        interval: u32,
+    },
 }
 
 impl OperatorCostStrategy {
@@ -537,7 +545,9 @@ impl OperatorCostStrategy {
     pub fn cost(&self, op: &Operator) -> i64 {
         match self {
             OperatorCostStrategy::Table(cost) => cost.cost(op),
-            OperatorCostStrategy::Default => default_operator_cost(op),
+            OperatorCostStrategy::Default | OperatorCostStrategy::SparseV1 { .. } => {
+                default_operator_cost(op)
+            }
         }
     }
 
@@ -546,9 +556,29 @@ impl OperatorCostStrategy {
         match self {
             OperatorCostStrategy::Table(cost) => &cost.variable,
             OperatorCostStrategy::Default => &DEFAULT_VARIABLE_OPERATOR_COST,
+            OperatorCostStrategy::SparseV1 { .. } => &FLAT_VARIABLE_OPERATOR_COST,
         }
     }
 }
+
+const FLAT_VARIABLE_OPERATOR_COST: VariableOperatorCost = VariableOperatorCost {
+    memory_copy_per_byte: 0,
+    memory_fill_per_byte: 0,
+    memory_init_per_byte: 0,
+    memory_grow_per_page: 0,
+    table_copy_per_element: 0,
+    table_fill_per_element: 0,
+    table_init_per_element: 0,
+    table_grow_per_element: 0,
+    array_copy_per_element: 0,
+    array_fill_per_element: 0,
+    array_new_data_per_element: 0,
+    array_init_data_per_element: 0,
+    array_new_elem_per_element: 0,
+    array_init_elem_per_element: 0,
+    array_new_default_per_element: 0,
+    array_new_per_element: 0,
+};
 
 const DEFAULT_VARIABLE_OPERATOR_COST: VariableOperatorCost = VariableOperatorCost::new();
 

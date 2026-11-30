@@ -39,10 +39,10 @@ use wasmtime_environ::{
     FrameStateSlotBuilder, FrameValType, FuncIndex, FuncKey, GlobalConstValue, GlobalIndex,
     IndexType, KnownFunc, Memory, MemoryIndex, MemoryInit, MemorySegmentOffset, MemoryTunables,
     Module, ModuleInternedTypeIndex, ModuleTranslation, ModuleTypesBuilder,
-    NUM_COMPONENT_CONTEXT_SLOTS, PassiveElemIndex, PtrSize, RuntimeDataIndex, Table, TableIndex,
-    TableInitialValue, TableSegment, TableSegmentElements, TagIndex, Tunables, TypeConvert,
-    TypeIndex, VMOffsets, WasmCompositeInnerType, WasmFuncType, WasmHeapTopType, WasmHeapType,
-    WasmRefType, WasmResult, WasmStorageType, WasmValType,
+    NUM_COMPONENT_CONTEXT_SLOTS, OperatorCostStrategy, PassiveElemIndex, PtrSize, RuntimeDataIndex,
+    Table, TableIndex, TableInitialValue, TableSegment, TableSegmentElements, TagIndex, Tunables,
+    TypeConvert, TypeIndex, VMOffsets, WasmCompositeInnerType, WasmFuncType, WasmHeapTopType,
+    WasmHeapType, WasmRefType, WasmResult, WasmStorageType, WasmValType,
 };
 use wasmtime_environ::{FUNCREF_INIT_BIT, FUNCREF_MASK};
 
@@ -135,6 +135,17 @@ macro_rules! declare_function_signatures {
 }
 wasmtime_environ::foreach_builtin_function!(declare_function_signatures);
 
+/// Partition reachable operators into lexical bands. A forward path visits a
+/// subsequence of a band until it passes a cut or reaches a join spanning a
+/// cut. The width leaves one unit for a callee's debit before its entry check.
+struct FuelBands {
+    width: i64,
+    used: i64,
+    index: u64,
+    /// Band at the opening of each control frame (including the function).
+    scope_entry: Vec<u64>,
+}
+
 /// The `FuncEnvironment` implementation for use by the `ModuleEnvironment`.
 pub struct FuncEnvironment<'module_environment> {
     compiler: &'module_environment Compiler,
@@ -201,6 +212,7 @@ pub struct FuncEnvironment<'module_environment> {
     epoch_ptr_var: cranelift_frontend::Variable,
 
     fuel_consumed: i64,
+    fuel_bands: Option<FuelBands>,
 
     /// A stack limit for when signals-based traps are disabled.
     ///
@@ -294,6 +306,15 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             // Start with at least one fuel being consumed because even empty
             // functions should consume at least some fuel.
             fuel_consumed: 1,
+            fuel_bands: match tunables.operator_cost {
+                OperatorCostStrategy::SparseV1 { interval } => Some(FuelBands {
+                    width: i64::from(interval) - 1,
+                    used: 0,
+                    index: 0,
+                    scope_entry: vec![0],
+                }),
+                _ => None,
+            },
 
             translation,
 
@@ -482,7 +503,33 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         // On exiting the function we need to be sure to save the fuel we have
         // cached locally in `self.fuel_var` back into the Store-defined
         // location.
+        if self.fuel_bands.is_some() {
+            // The synthetic startup function can end in a constant expression.
+            self.fuel_increment_var(builder);
+        }
         self.fuel_save_from_var(builder);
+    }
+
+    fn charge_fuel(&mut self, builder: &mut FunctionBuilder, cost: i64) {
+        if let Some(bands) = &mut self.fuel_bands {
+            debug_assert!((0..=1).contains(&cost));
+            bands.used += cost;
+            if bands.used > bands.width {
+                bands.used = cost;
+                bands.index += 1;
+                self.fuel_check(builder);
+            }
+        }
+        self.fuel_consumed += cost;
+    }
+
+    pub(crate) fn resume_catch_fuel(&mut self, builder: &mut FunctionBuilder) {
+        if self.fuel_bands.is_some() {
+            // The throwing frame published its balance before unwinding.
+            debug_assert_eq!(self.fuel_consumed, 0);
+            self.fuel_load_into_var(builder);
+            self.fuel_check(builder);
+        }
     }
 
     fn fuel_before_op(
@@ -499,7 +546,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             return;
         }
 
-        self.fuel_consumed += self.tunables.operator_cost.cost(op);
+        self.charge_fuel(builder, self.tunables.operator_cost.cost(op));
 
         match op {
             // Exiting a function (via a return or unreachable) or otherwise
@@ -521,6 +568,16 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             | Operator::Throw { .. } | Operator::ThrowRef => {
                 self.fuel_increment_var(builder);
                 self.fuel_save_from_var(builder);
+            }
+
+            Operator::CallRef { .. } if self.fuel_bands.is_some() => {
+                self.fuel_increment_var(builder);
+                self.fuel_save_from_var(builder);
+            }
+            Operator::TryTable { .. } if self.fuel_bands.is_some() => {
+                // The landing pads are compiled out of line. Clear the
+                // buffered prefix before switching to their blocks.
+                self.fuel_increment_var(builder);
             }
 
             // To ensure all code preceding a loop is only counted once we
@@ -579,11 +636,15 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
     fn fuel_after_op(&mut self, op: &Operator<'_>, builder: &mut FunctionBuilder<'_>) {
         // After a function call we need to reload our fuel value since the
         // function may have changed it.
-        match op {
-            Operator::Call { .. } | Operator::CallIndirect { .. } => {
-                self.fuel_load_into_var(builder);
+        if matches!(op, Operator::Call { .. } | Operator::CallIndirect { .. })
+            || (self.fuel_bands.is_some() && matches!(op, Operator::CallRef { .. }))
+        {
+            self.fuel_load_into_var(builder);
+            if self.fuel_bands.is_some() {
+                // Returning through a chain of frames must not join all their
+                // suffixes into one unchecked segment.
+                self.fuel_check(builder);
             }
-            _ => {}
         }
     }
 
@@ -5098,6 +5159,17 @@ impl FuncEnvironment<'_> {
     ) -> WasmResult<()> {
         if self.tunables.consume_fuel {
             self.fuel_before_op(op, builder, self.is_reachable());
+            if let Some(bands) = &mut self.fuel_bands
+                && matches!(
+                    op,
+                    Operator::Block { .. }
+                        | Operator::Loop { .. }
+                        | Operator::If { .. }
+                        | Operator::TryTable { .. }
+                )
+            {
+                bands.scope_entry.push(bands.index);
+            }
         }
         if self.is_reachable() && self.state_slot.is_some() {
             let builtin = self.builtin_functions.patchable_breakpoint(builder.func);
@@ -5116,6 +5188,18 @@ impl FuncEnvironment<'_> {
         validator: &FuncValidator<impl WasmModuleResources>,
         builder: &mut FunctionBuilder,
     ) -> WasmResult<()> {
+        if let Some(bands) = &mut self.fuel_bands {
+            let entry = match op {
+                Operator::End => bands.scope_entry.pop(),
+                Operator::Else => bands.scope_entry.last().copied(),
+                _ => None,
+            };
+            // A forward branch may have skipped a lexical cut. Check at
+            // the resolved target before charging any more operators.
+            if entry.is_some_and(|band| band != bands.index) && self.is_reachable() {
+                self.fuel_check(builder);
+            }
+        }
         if self.tunables.consume_fuel && self.is_reachable() {
             self.fuel_after_op(op, builder);
         }
@@ -6045,6 +6129,12 @@ impl FuncEnvironment<'_> {
             // need initialization, so this is skipped, and otherwise it's the
             // actual base pointer that's going to be used.
             MemorySegmentOffset::Static(n) => {
+                // The optional initialization arm can flush previously buffered
+                // startup charges. Publish them to the local SSA value before
+                // the fork so the skipped arm carries the same earlier debit.
+                if self.fuel_bands.is_some() {
+                    self.fuel_increment_var(builder);
+                }
                 let current_block = builder.current_block().unwrap();
                 let init_block = builder.create_block();
                 let end_block = builder.create_block();
@@ -6089,7 +6179,7 @@ impl FuncEnvironment<'_> {
         // Manuall manage fuel around the call as the `Call` opcode does for
         // normal wasm to ensure that it's correctly accounted for.
         if self.tunables.consume_fuel {
-            self.fuel_consumed += 1;
+            self.charge_fuel(builder, 1);
             self.fuel_increment_var(builder);
             self.fuel_save_from_var(builder);
         }
@@ -6116,7 +6206,7 @@ impl FuncEnvironment<'_> {
         let mut stack = Vec::new();
         for op in expr.ops() {
             if self.tunables.consume_fuel {
-                self.fuel_consumed += 1;
+                self.charge_fuel(builder, 1);
             }
             match op {
                 ConstOp::I32Const(i) => {

@@ -2980,13 +2980,36 @@ fn run_export_with_internal_adapter() -> Result<()> {
   (export "run" (func $b "run"))
 )
 "#;
-    let engine = super::engine();
-    let component = Component::new(&engine, component)?;
-    let mut store = Store::new(&engine, ());
-    let linker = Linker::new(&engine);
-    let instance = linker.instantiate(&mut store, &component)?;
-    let run = instance.get_typed_func::<(), (u32,)>(&mut store, "run")?;
-    assert_eq!(run.call(&mut store, ())?, (5,));
+    // Compare the complete call through the generated adapter with the
+    // ordinary compiler's meter. Neither authored core function does bulk work.
+    let mut charges = Vec::new();
+    for (metered, k) in [
+        (false, None),
+        (true, None),
+        (true, Some(256)),
+        (true, Some(1024)),
+    ] {
+        let mut config = super::config();
+        config.consume_fuel(metered).fuel_checkpoint_interval(k);
+        let engine = wasmtime::Engine::new(&config)?;
+        let component = Component::new(&engine, component)?;
+        let mut store = Store::new(&engine, ());
+        if metered {
+            store.set_fuel(10_000)?;
+        }
+        let linker = Linker::new(&engine);
+        let instance = linker.instantiate(&mut store, &component)?;
+        let run = instance.get_typed_func::<(), (u32,)>(&mut store, "run")?;
+        let start = metered.then(|| store.get_fuel()).transpose()?;
+        assert_eq!(run.call(&mut store, ())?, (5,));
+        if let Some(start) = start {
+            charges.push(start - store.get_fuel()?);
+        }
+    }
+    // The two authored functions consume seven units in total. The
+    // translated adapter must also contribute to the charge.
+    assert!(charges[0] > 7);
+    assert_eq!(charges, [charges[0]; 3]);
     Ok(())
 }
 
