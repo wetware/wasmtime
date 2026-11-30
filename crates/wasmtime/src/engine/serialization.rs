@@ -12,7 +12,7 @@
 //! Wasmtime AOT artifacts are ELF files so the data for the engine here is
 //! stored into a section of the output file. The structure of this section is:
 //!
-//! 1. A version byte, currently `VERSION`.
+//! 1. The engine section version byte.
 //! 2. A byte indicating how long the next field is.
 //! 3. A version string of the length of the previous byte value.
 //! 4. A `postcard`-encoded `Metadata` structure.
@@ -36,7 +36,14 @@ use object::{
 use serde_derive::{Deserialize, Serialize};
 use wasmtime_environ::{FlagValue, ObjectKind, OperatorCostStrategy, Tunables, obj};
 
-const VERSION: u8 = 0;
+impl Engine {
+    // The pinned format used zero for every configuration. Artifacts with
+    // both options enabled must distinguish whether epoch callbacks see
+    // the live fuel counter, even with ModuleVersionStrategy::None.
+    pub(crate) fn engine_section_version(&self) -> u8 {
+        u8::from(self.tunables().consume_fuel && self.tunables().epoch_interruption)
+    }
+}
 
 /// Verifies that the serialized engine in `mmap` is compatible with the
 /// `engine` provided.
@@ -102,7 +109,7 @@ pub fn check_compatible(engine: &Engine, mmap: &[u8], expected: ObjectKind) -> R
     let (first, data) = data
         .split_first()
         .ok_or_else(|| format_err!("invalid engine section"))?;
-    if *first != VERSION {
+    if *first != engine.engine_section_version() {
         bail!("mismatched version in engine section");
     }
     let (len, data) = data
@@ -135,7 +142,7 @@ pub fn append_compiler_info(engine: &Engine, obj: &mut Object<'_>, metadata: &Me
         object::SectionKind::ReadOnlyData,
     );
     let mut data = Vec::new();
-    data.push(VERSION);
+    data.push(engine.engine_section_version());
     let version = engine.config().module_version.as_str();
     // This precondition is checked in Config::module_version:
     assert!(
@@ -514,6 +521,33 @@ mod test {
         hash::{Hash, Hasher},
     };
     use tempfile::TempDir;
+
+    #[test]
+    fn epoch_fuel_artifact_revision() -> Result<()> {
+        use object::{Object as _, ObjectSection as _};
+
+        let mut config = Config::new();
+        config.module_version(ModuleVersionStrategy::None)?;
+        for (fuel, epoch, version) in [
+            (false, false, 0),
+            (true, false, 0),
+            (false, true, 0),
+            (true, true, 1),
+        ] {
+            config.consume_fuel(fuel).epoch_interruption(epoch);
+            let engine = Engine::new(&config)?;
+            let mut bytes = engine.precompile_module(b"(module)")?;
+            let file = object::File::parse(&bytes[..]).unwrap();
+            let section = file.section_by_name(obj::ELF_WASM_ENGINE).unwrap();
+            let offset = section.file_range().unwrap().0 as usize;
+            assert_eq!(bytes[offset], version);
+            check_compatible(&engine, &bytes, ObjectKind::Module)?;
+            bytes[offset] ^= 1;
+            let err = check_compatible(&engine, &bytes, ObjectKind::Module).unwrap_err();
+            assert_eq!(err.to_string(), "mismatched version in engine section");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_architecture_mismatch() -> Result<()> {

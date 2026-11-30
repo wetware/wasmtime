@@ -623,3 +623,72 @@ fn gc_during_epoch_callback() -> Result<()> {
     }
     Ok(())
 }
+
+#[wasmtime_test(strategies(not(Winch)))]
+async fn fuel_replacement_at_epoch_yield(config: &mut Config) -> Result<()> {
+    config.consume_fuel(true).epoch_interruption(true);
+    let engine = Engine::new(config)?;
+    let module = Module::new(
+        &engine,
+        r#"(module
+            (import "" "bump_epoch" (func $tick))
+            (func (export "go") (result i32)
+                call $tick
+                i32.const 41
+                (loop (param i32) (result i32) i32.const 1 i32.add)))"#,
+    )?;
+    let mut store = Store::new(&engine, ());
+    store.set_epoch_deadline(1);
+    store.set_fuel(100)?;
+    let instance = make_env(&engine)
+        .instantiate_async(&mut store, &module)
+        .await?;
+    let go = instance.get_typed_func::<(), i32>(&mut store, "go")?;
+
+    store.set_fuel(100)?;
+    store.epoch_deadline_callback(|mut cx| {
+        // The entry, call, and constant preceding the loop have been charged.
+        assert_eq!(cx.get_fuel()?, 97);
+        cx.set_fuel(50)?;
+        Ok(UpdateDeadline::Yield(1))
+    });
+
+    let (result, yields) = CountPending::new(Box::pin(go.call_async(&mut store, ()))).await;
+    assert_eq!(yields, 1);
+    assert_eq!(result?, 42);
+    assert_eq!(store.get_fuel()?, 48);
+    Ok(())
+}
+
+#[wasmtime_test(strategies(not(Winch)))]
+fn fuel_after_epoch_callback_reentry(config: &mut Config) -> Result<()> {
+    config.consume_fuel(true).epoch_interruption(true);
+    let engine = Engine::new(config)?;
+    let module = Module::new(&engine, "(func (export \"go\") (result i32) i32.const 42)")?;
+    let mut store = Store::new(&engine, ());
+    store.set_epoch_deadline(1);
+    store.set_fuel(100)?;
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let go = instance.get_typed_func::<(), i32>(&mut store, "go")?;
+
+    store.set_fuel(100)?;
+    store.set_epoch_deadline(0);
+    let nested = go.clone();
+    store.epoch_deadline_callback(move |mut cx| {
+        assert_eq!(cx.get_fuel()?, 99);
+        cx.set_epoch_deadline(1);
+        cx.set_fuel(50)?;
+        assert_eq!(nested.call(&mut cx, ())?, 42);
+        assert_eq!(cx.get_fuel()?, 48);
+        Ok(UpdateDeadline::Continue(1))
+    });
+    assert_eq!(go.call(&mut store, ())?, 42);
+    assert_eq!(store.get_fuel()?, 47);
+
+    store.set_epoch_deadline(0);
+    store.epoch_deadline_trap();
+    let err = go.call(&mut store, ()).unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+    assert_eq!(store.get_fuel()?, 46);
+    Ok(())
+}
