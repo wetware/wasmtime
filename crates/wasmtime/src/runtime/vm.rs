@@ -219,6 +219,10 @@ pub unsafe trait VMStore: 'static {
     #[cfg(feature = "call-hook")]
     fn call_hook(&mut self, s: crate::CallHook) -> Result<()>;
 
+    /// Notify the embedder after a successful refill and its optional yield.
+    #[cfg(feature = "async")]
+    fn fuel_refill_hook(&mut self) -> Result<()>;
+
     /// Callback invoked whenever an instance observes a new epoch
     /// number. Cannot fail; cooperative epoch-based yielding is
     /// completely semantically transparent. Returns the new deadline.

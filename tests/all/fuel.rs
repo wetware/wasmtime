@@ -3,6 +3,7 @@ use wasmtime_test_macros::wasmtime_test;
 use wast::parser::{self, Parse, ParseBuffer, Parser};
 use wast::token::Span;
 
+mod refill;
 mod sparse_checkpoint;
 
 mod kw {

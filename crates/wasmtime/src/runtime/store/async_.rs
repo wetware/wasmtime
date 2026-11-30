@@ -6,6 +6,7 @@ use crate::prelude::*;
 use crate::runtime::vm::VMStore;
 use crate::store::{Asyncness, ResourceLimiterInner, StoreInner, StoreOpaque};
 use crate::{Store, StoreContextMut, UpdateDeadline};
+use core::pin::Pin;
 
 /// An object that can take callbacks when the runtime enters or exits hostcalls.
 #[cfg(feature = "call-hook")]
@@ -16,7 +17,42 @@ pub trait CallHookHandler<T>: Send {
     async fn handle_call_event(&self, t: StoreContextMut<'_, T>, ch: CallHook) -> Result<()>;
 }
 
+pub(super) type FuelRefillHook<T> = dyn for<'a> Fn(StoreContextMut<'a, T>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+    + Send
+    + Sync;
+
 impl<T> Store<T> {
+    /// Registers a callback for successful fuel refills. Registration requires
+    /// subsequent Wasm calls on this store to use async entry points.
+    ///
+    /// Wasmtime calls the hook after restoring a positive active fuel balance
+    /// and completing any yield configured by [`Store::fuel_async_yield_interval`].
+    /// Exhaustion traps without calling the hook. The callback can read the
+    /// synchronized balance with [`StoreContextMut::get_fuel`] and replace it
+    /// with [`StoreContextMut::set_fuel`] before guest execution resumes.
+    /// The hook runs before the ordinary return-from-host call hook. Returning
+    /// an error starts error propagation through the ordinary call hooks.
+    ///
+    /// A pending callback retains the store. The embedder can wait for a new
+    /// grant while holding the context. Cancelling the executing fiber drops
+    /// the pending callback. Dropping a concurrent component result handle
+    /// alone leaves its task running. The embedder settles grants on cancellation.
+    /// Fuel belongs to the store, including across guest reentry. A callback
+    /// that explicitly invokes more Wasm can receive nested refill callbacks.
+    /// An embedder that tracks executor handoffs must observe them separately.
+    pub fn fuel_refill_hook_async(
+        &mut self,
+        hook: impl for<'a> Fn(
+            StoreContextMut<'a, T>,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.inner.fuel_refill_hook = Some(alloc::sync::Arc::new(hook));
+        self.inner.set_async_required(Asyncness::Yes);
+    }
+
     /// Configures the [`ResourceLimiterAsync`](crate::ResourceLimiterAsync)
     /// used to limit resource creation within this [`Store`].
     ///
