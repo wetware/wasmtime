@@ -3,6 +3,8 @@ use wasmtime_test_macros::wasmtime_test;
 use wast::parser::{self, Parse, ParseBuffer, Parser};
 use wast::token::Span;
 
+mod sparse_checkpoint;
+
 mod kw {
     wast::custom_keyword!(assert_fuel);
 }
