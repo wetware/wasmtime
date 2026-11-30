@@ -860,6 +860,13 @@ impl std::hash::Hash for HashedEngineCompileEnv<'_> {
         self.0.features().hash(hasher);
         config.wmemcheck.hash(hasher);
 
+        // Preserve the cache key for configurations with the original
+        // engine section version.
+        let version = self.0.engine_section_version();
+        if version != 0 {
+            version.hash(hasher);
+        }
+
         // Catch accidental bugs of reusing across crate versions.
         config.module_version.hash(hasher);
     }

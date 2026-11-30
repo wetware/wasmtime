@@ -801,9 +801,19 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
 
         let new_epoch = self.builtin_functions.new_epoch(builder.func);
         let vmctx = self.vmctx_val(&mut builder.cursor());
+        // Both callers run fuel_check first, folding pending charges into
+        // fuel_var. Publish only on the taken path: new_epoch can inspect
+        // fuel, replace it, or yield before returning to this frame.
+        if self.tunables.consume_fuel {
+            debug_assert_eq!(self.fuel_consumed, 0);
+            self.fuel_save_from_var(builder);
+        }
         // new_epoch() returns the new deadline, so we don't have to
         // reload it.
         let call = builder.ins().call(new_epoch, &[vmctx]);
+        if self.tunables.consume_fuel {
+            self.fuel_load_into_var(builder);
+        }
         let new_deadline = *builder.func.dfg.inst_results(call).first().unwrap();
         builder.def_var(self.epoch_deadline_var, new_deadline);
         builder.ins().jump(continuation_block, &[]);
