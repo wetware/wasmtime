@@ -683,8 +683,11 @@ fn out_of_gas(store: &mut dyn VMStore, _instance: InstanceId) -> Result<()> {
         if store.fuel_yield_interval.is_some() {
             store.yield_now().await;
         }
-        Ok(())
-    })?
+        Ok::<_, crate::Error>(())
+    })??;
+    #[cfg(feature = "async")]
+    store.fuel_refill_hook()?;
+    Ok(())
 }
 
 // Hook for when an instance observes that the epoch has changed.

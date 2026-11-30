@@ -240,6 +240,8 @@ pub struct StoreInner<T: 'static> {
 
     limiter: Option<ResourceLimiterInner<T>>,
     call_hook: Option<CallHookInner<T>>,
+    #[cfg(feature = "async")]
+    fuel_refill_hook: Option<alloc::sync::Arc<async_::FuelRefillHook<T>>>,
     #[cfg(target_has_atomic = "64")]
     epoch_deadline_behavior:
         Option<Box<dyn FnMut(StoreContextMut<T>) -> Result<UpdateDeadline> + Send + Sync>>,
@@ -764,6 +766,8 @@ impl<T> Store<T> {
             inner,
             limiter: None,
             call_hook: None,
+            #[cfg(feature = "async")]
+            fuel_refill_hook: None,
             #[cfg(target_has_atomic = "64")]
             epoch_deadline_behavior: None,
             data_no_provenance: ManuallyDrop::new(data),
@@ -2332,6 +2336,18 @@ unsafe impl<T> VMStore for StoreInner<T> {
     #[cfg(feature = "call-hook")]
     fn call_hook(&mut self, s: CallHook) -> Result<()> {
         StoreInner::call_hook(self, s)
+    }
+
+    #[cfg(feature = "async")]
+    fn fuel_refill_hook(&mut self) -> Result<()> {
+        if let Some(hook) = self.fuel_refill_hook.clone() {
+            crate::ensure!(
+                self.can_block(),
+                "fuel refill hook requires an async Wasm call"
+            );
+            StoreContextMut(self).with_blocking(|store, cx| cx.block_on(hook(store)))??;
+        }
+        Ok(())
     }
 
     fn resource_limiter_and_store_opaque(
