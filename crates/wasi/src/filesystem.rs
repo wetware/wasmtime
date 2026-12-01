@@ -61,12 +61,54 @@ impl HasData for WasiFilesystem {
     type Data<'a> = WasiFilesystemCtxView<'a>;
 }
 
+/// The initiating owner of a P3 file stream session.
+#[cfg(feature = "p3")]
+pub trait FilesystemStreamOwner: Send + Sync {
+    /// Return whether the initiating owner has closed.
+    ///
+    /// Wasmtime can call this method during stream destruction. The method must
+    /// return promptly and must not panic.
+    fn is_cancelled(&self) -> bool;
+
+    /// Order entry into one native chunk against closure of the owner.
+    ///
+    /// Wasmtime calls this method on a blocking worker immediately before the
+    /// native body. The method must serialize this decision with owner closure,
+    /// return promptly, and must not panic.
+    fn try_enter(&self) -> bool;
+
+    /// Record a native failure after the initiating owner closes or the status
+    /// receiver can no longer report the failure.
+    ///
+    /// Wasmtime can call this method on a blocking worker. The method must
+    /// return promptly and must not panic.
+    fn abandoned_error(&self, error: &str);
+}
+
+#[cfg(feature = "p3")]
+struct LifetimeOnly<T>(#[allow(dead_code)] Mutex<T>);
+
+#[cfg(feature = "p3")]
+impl<T: Send> FilesystemStreamOwner for LifetimeOnly<T> {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    fn try_enter(&self) -> bool {
+        true
+    }
+    fn abandoned_error(&self, _: &str) {}
+}
+
 /// Shared ownership of one admitted native filesystem operation or session.
 ///
 /// Cloning shares the admission; it does not call the hook again. Wasmtime never
 /// accesses the value, and its destructor can run on a native worker thread.
 #[derive(Clone)]
 pub struct FilesystemOperation {
+    #[cfg(feature = "p3")]
+    pub(crate) inner: Arc<dyn FilesystemStreamOwner>,
+    #[cfg(not(feature = "p3"))]
     _inner: Arc<dyn Send + Sync>,
 }
 
@@ -74,8 +116,23 @@ impl FilesystemOperation {
     /// Retains `value` until the operation's last owner is released.
     /// A mutex allows values which are `Send` without requiring `Sync`.
     pub fn new(value: impl Send + 'static) -> Self {
+        #[cfg(feature = "p3")]
+        {
+            return Self::with_stream_owner(LifetimeOnly(Mutex::new(value)));
+        }
+        #[cfg(not(feature = "p3"))]
+        {
+            Self {
+                _inner: Arc::new(Mutex::new(value)),
+            }
+        }
+    }
+
+    /// Retains an owner that can withdraw queued P3 stream chunks.
+    #[cfg(feature = "p3")]
+    pub fn with_stream_owner(owner: impl FilesystemStreamOwner + 'static) -> Self {
         Self {
-            _inner: Arc::new(Mutex::new(value)),
+            inner: Arc::new(owner),
         }
     }
 }

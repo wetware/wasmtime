@@ -1,7 +1,7 @@
 use crate::filesystem::sys;
 use crate::filesystem::{
-    Descriptor, Dir, File, FilesystemOperation, NativeOperation, WasiFilesystem,
-    WasiFilesystemCtxView,
+    Descriptor, Dir, File, FilesystemOperation, FilesystemStreamOwner, NativeOperation,
+    WasiFilesystem, WasiFilesystemCtxView,
 };
 use crate::p3::bindings::clocks::system_clock;
 use crate::p3::bindings::filesystem::types::{
@@ -173,26 +173,224 @@ fn systemtimespec_from(t: NewTimestamp) -> Result<Option<SystemTime>, ErrorCode>
     }
 }
 
+// The stream and its single in-flight chunk share the terminal sender. Dropping
+// a Store can abort a queued job, but cannot publish success for a running one.
+struct StreamReceipt {
+    sender: Option<oneshot::Sender<Result<(), ErrorCode>>>,
+    owner: Option<std::sync::Weak<dyn FilesystemStreamOwner>>,
+    state: std::sync::Mutex<StreamReceiptState>,
+    result: Option<Result<(), ErrorCode>>,
+    result_is_native_error: bool,
+}
+
+struct StreamReceiptState {
+    operation: Option<FilesystemOperation>,
+    owner_closed: bool,
+    settled_result: Option<Result<(), ErrorCode>>,
+    settled_result_is_native: bool,
+    error_reported: bool,
+}
+
+impl StreamReceipt {
+    fn new(
+        sender: oneshot::Sender<Result<(), ErrorCode>>,
+        operation: Option<FilesystemOperation>,
+    ) -> Arc<Self> {
+        let owner = operation
+            .as_ref()
+            .map(|operation| Arc::downgrade(&operation.inner));
+        Arc::new(Self {
+            sender: Some(sender),
+            owner,
+            state: std::sync::Mutex::new(StreamReceiptState {
+                operation,
+                owner_closed: false,
+                settled_result: None,
+                settled_result_is_native: false,
+                error_reported: false,
+            }),
+            result: Some(Ok(())),
+            result_is_native_error: false,
+        })
+    }
+
+    fn begin_chunk(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.settled_result = None;
+        state.settled_result_is_native = false;
+    }
+
+    fn run<T>(&self, body: impl FnOnce() -> io::Result<T>) -> Result<T, ErrorCode> {
+        let (operation, admitted) = {
+            let mut state = self.state.lock().unwrap();
+            if state.owner_closed {
+                return Err(ErrorCode::Interrupted);
+            }
+            state.settled_result = None;
+            state.settled_result_is_native = false;
+            let operation = state.operation.take();
+            let admitted = operation
+                .as_ref()
+                .is_none_or(|operation| operation.inner.try_enter());
+            if !admitted {
+                state.owner_closed = true;
+                state.settled_result = Some(Err(ErrorCode::Interrupted));
+            }
+            (operation, admitted)
+        };
+        if !admitted {
+            drop(operation);
+            return Err(ErrorCode::Interrupted);
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+            Ok(Ok(value)) => {
+                self.settle(operation, Ok(()));
+                Ok(value)
+            }
+            Ok(Err(error)) => {
+                let error = ErrorCode::from(error);
+                self.settle(operation, Err(error.clone()));
+                Err(error)
+            }
+            Err(panic) => {
+                self.settle(operation, Err(ErrorCode::Io));
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    fn settle(&self, operation: Option<FilesystemOperation>, result: Result<(), ErrorCode>) {
+        let receiver_closed = self.sender.as_ref().unwrap().is_closed();
+        let initiating_owner_closed = self.owner_cancelled();
+        let mut reporter = None;
+        {
+            let mut state = self.state.lock().unwrap();
+            if result.is_err()
+                && (initiating_owner_closed || receiver_closed)
+                && !state.error_reported
+            {
+                reporter = operation
+                    .as_ref()
+                    .map(|operation| Arc::clone(&operation.inner));
+                state.error_reported = true;
+            }
+            state.settled_result_is_native = true;
+            state.settled_result = Some(result.clone());
+            state.operation = operation;
+        }
+        if let (Some(reporter), Err(error)) = (reporter, result) {
+            reporter.abandoned_error(&format!("{error:?}"));
+        }
+    }
+
+    fn close_stream(&self) {
+        let receiver_closed = self.sender.as_ref().unwrap().is_closed();
+        let initiating_owner_closed = self.owner_cancelled();
+        let mut reporter = None;
+        let mut error = None;
+        let operation = {
+            let mut state = self.state.lock().unwrap();
+            state.owner_closed = true;
+            if state.settled_result.is_none() {
+                state.settled_result = Some(Err(ErrorCode::Interrupted));
+                state.settled_result_is_native = false;
+            }
+            if matches!(state.settled_result, Some(Err(_)))
+                && state.settled_result_is_native
+                && (initiating_owner_closed || receiver_closed)
+                && !state.error_reported
+            {
+                if let (Some(Err(native_error)), Some(operation)) =
+                    (&state.settled_result, state.operation.as_ref())
+                {
+                    reporter = Some(Arc::clone(&operation.inner));
+                    error = Some(native_error.clone());
+                }
+                state.error_reported = true;
+            }
+            if state.settled_result_is_native {
+                None
+            } else {
+                state.operation.take()
+            }
+        };
+        if let (Some(reporter), Some(error)) = (reporter, error) {
+            reporter.abandoned_error(&format!("{error:?}"));
+        }
+        drop(operation);
+    }
+
+    fn owner_cancelled(&self) -> bool {
+        self.owner
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|owner| owner.is_cancelled())
+    }
+
+    fn close(receipt: &mut Option<Arc<Self>>, result: Result<(), ErrorCode>) {
+        if let Some(mut receipt) = receipt.take() {
+            // Terminal polling follows the join, so only the stream owns the receipt.
+            let receipt = Arc::get_mut(&mut receipt).expect("native stream chunk still running");
+            let state = receipt.state.get_mut().unwrap();
+            receipt.result_is_native_error = result.is_err() && state.settled_result_is_native;
+            state.settled_result.take();
+            state.settled_result_is_native = false;
+            receipt.result = Some(result);
+        }
+    }
+}
+
+impl Drop for StreamReceipt {
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap();
+        if let Some(result) = state.settled_result.take() {
+            self.result_is_native_error = result.is_err() && state.settled_result_is_native;
+            self.result = Some(result);
+        }
+        let operation = state.operation.take();
+        if let Err(Err(error)) = self
+            .sender
+            .take()
+            .unwrap()
+            .send(self.result.take().unwrap())
+        {
+            if self.result_is_native_error && !state.error_reported {
+                if let Some(operation) = operation.as_ref() {
+                    operation.inner.abandoned_error(&format!("{error:?}"));
+                    state.error_reported = true;
+                }
+            }
+        }
+    }
+}
+
 struct ReadStreamProducer {
     file: File,
     offset: u64,
-    result: Option<oneshot::Sender<Result<(), ErrorCode>>>,
-    operation: Option<FilesystemOperation>,
-    task: Option<JoinHandle<std::io::Result<BytesMut>>>,
+    receipt: Option<Arc<StreamReceipt>>,
+    task: Option<JoinHandle<Result<BytesMut, ErrorCode>>>,
 }
 
 impl Drop for ReadStreamProducer {
     fn drop(&mut self) {
-        self.close(Ok(()))
+        if let Some(task) = &self.task {
+            self.receipt.as_ref().unwrap().close_stream();
+            task.abort();
+        } else if self
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.owner_cancelled())
+        {
+            self.receipt.as_ref().unwrap().close_stream();
+        } else {
+            self.close(Ok(()));
+        }
     }
 }
 
 impl ReadStreamProducer {
     fn close(&mut self, res: Result<(), ErrorCode>) {
-        if let Some(tx) = self.result.take() {
-            _ = tx.send(res);
-        }
-        self.operation.take();
+        StreamReceipt::close(&mut self.receipt, res);
     }
 
     /// Update the internal `offset` field after reading `amt` bytes from the file.
@@ -221,7 +419,7 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
         mut dst: Destination<'a, Self::Item, Self::Buffer>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if self.result.is_none() {
+        if self.receipt.is_none() {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         if self.file.as_blocking_file().is_some() {
@@ -232,15 +430,17 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
             if buf.is_empty() {
                 return Poll::Ready(Ok(StreamResult::Completed));
             }
-            let result_tx = self.result.take();
-            let operation = self.operation.take();
+            let receipt = self.receipt.take().unwrap();
             let offset = self.offset;
             let file = self.file.as_blocking_file().unwrap();
-            #[cfg(test)]
-            super::lifecycle_tests::native_work_gate(super::lifecycle_tests::NativeWorkSite::Read);
-            let result = sys::read_at_cursor_unspecified(file, buf, offset);
-            self.operation = operation;
-            self.result = result_tx;
+            let result = receipt.run(|| {
+                #[cfg(test)]
+                super::lifecycle_tests::native_work_gate(
+                    super::lifecycle_tests::NativeWorkSite::Read,
+                );
+                sys::read_at_cursor_unspecified(file, buf, offset)
+            });
+            self.receipt = Some(receipt);
             return match result {
                 Ok(0) => {
                     self.close(Ok(()));
@@ -251,7 +451,7 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
                     Poll::Ready(Ok(self.complete_read(n)))
                 }
                 Err(err) => {
-                    self.close(Err(err.into()));
+                    self.close(Err(err));
                     Poll::Ready(Ok(StreamResult::Dropped))
                 }
             };
@@ -259,14 +459,18 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
 
         // Lazily spawn a read task if one hasn't already been spawned yet.
         let me = &mut *self;
+        if me.task.is_none() {
+            me.receipt.as_ref().unwrap().begin_chunk();
+        }
         let task = me.task.get_or_insert_with(|| {
             let mut buf = dst.take_buffer();
             buf.resize(DEFAULT_BUFFER_CAPACITY, 0);
             let file = Arc::clone(me.file.as_file());
             let offset = me.offset;
-            let native = NativeOperation::new((file, buf), me.operation.clone());
+            let native = (file, buf, me.receipt.as_ref().unwrap().clone());
             spawn_blocking(move || {
-                native.run(|(file, buf)| {
+                let (file, buf, receipt) = &mut { native };
+                receipt.run(|| {
                     #[cfg(test)]
                     super::lifecycle_tests::native_work_gate(
                         super::lifecycle_tests::NativeWorkSite::Read,
@@ -287,6 +491,8 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
             // this still waits for the actual completion of the spawned task,
             // which won't actually happen if it's already executing.
             Poll::Pending if finish => {
+                // This cancels one chunk, not the stream session. A queued task
+                // still leaves the operation available for a later chunk.
                 task.abort();
                 ready!(Pin::new(task).poll(cx))
             }
@@ -304,7 +510,7 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
                 Poll::Ready(Ok(self.complete_read(n)))
             }
             Ok(Err(err)) => {
-                self.close(Err(err.into()));
+                self.close(Err(err));
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
             Err(err) => {
@@ -464,10 +670,9 @@ impl Drop for ReadDirStream {
 struct WriteStreamConsumer {
     file: File,
     location: WriteLocation,
-    result: Option<oneshot::Sender<Result<(), ErrorCode>>>,
-    operation: Option<FilesystemOperation>,
+    receipt: Option<Arc<StreamReceipt>>,
     buffer: BytesMut,
-    task: Option<JoinHandle<std::io::Result<(BytesMut, usize)>>>,
+    task: Option<JoinHandle<Result<(BytesMut, usize), ErrorCode>>>,
 }
 
 #[derive(Copy, Clone)]
@@ -486,8 +691,7 @@ impl WriteStreamConsumer {
         Self {
             file,
             location: WriteLocation::Offset(offset),
-            result: Some(result),
-            operation,
+            receipt: Some(StreamReceipt::new(result, operation)),
             buffer: BytesMut::default(),
             task: None,
         }
@@ -501,18 +705,14 @@ impl WriteStreamConsumer {
         Self {
             file,
             location: WriteLocation::End,
-            result: Some(result),
-            operation,
+            receipt: Some(StreamReceipt::new(result, operation)),
             buffer: BytesMut::default(),
             task: None,
         }
     }
 
     fn close(&mut self, res: Result<(), ErrorCode>) {
-        if let Some(result) = self.result.take() {
-            _ = result.send(res);
-        }
-        self.operation.take();
+        StreamReceipt::close(&mut self.receipt, res);
     }
 
     /// Update the internal `offset` field after writing `amt` bytes from the file.
@@ -554,37 +754,40 @@ impl<D> StreamConsumer<D> for WriteStreamConsumer {
         src: Source<Self::Item>,
         finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        if self.result.is_none() {
+        if self.receipt.is_none() {
             return Poll::Ready(Ok(StreamResult::Dropped));
         }
         let mut src = src.as_direct(store);
         if self.file.as_blocking_file().is_some() {
             // Once a blocking file, always a blocking file, so assert as such.
             assert!(self.task.is_none());
-            let result_tx = self.result.take();
-            let operation = self.operation.take();
+            let receipt = self.receipt.take().unwrap();
             let location = self.location;
             let file = self.file.as_blocking_file().unwrap();
-            #[cfg(test)]
-            super::lifecycle_tests::native_work_gate(match location {
-                WriteLocation::End => super::lifecycle_tests::NativeWorkSite::Append,
-                WriteLocation::Offset(_) => super::lifecycle_tests::NativeWorkSite::Write,
+            let result = receipt.run(|| {
+                #[cfg(test)]
+                super::lifecycle_tests::native_work_gate(match location {
+                    WriteLocation::End => super::lifecycle_tests::NativeWorkSite::Append,
+                    WriteLocation::Offset(_) => super::lifecycle_tests::NativeWorkSite::Write,
+                });
+                location.write(file, src.remaining())
             });
-            let result = location.write(file, src.remaining());
-            self.operation = operation;
-            self.result = result_tx;
+            self.receipt = Some(receipt);
             return match result {
                 Ok(n) => {
                     src.mark_read(n);
                     Poll::Ready(Ok(self.complete_write(n)))
                 }
                 Err(err) => {
-                    self.close(Err(err.into()));
+                    self.close(Err(err));
                     Poll::Ready(Ok(StreamResult::Dropped))
                 }
             };
         }
         let me = &mut *self;
+        if me.task.is_none() {
+            me.receipt.as_ref().unwrap().begin_chunk();
+        }
         let task = me.task.get_or_insert_with(|| {
             debug_assert!(me.buffer.is_empty());
             let remaining = src.remaining();
@@ -593,9 +796,10 @@ impl<D> StreamConsumer<D> for WriteStreamConsumer {
             let buf = mem::take(&mut me.buffer);
             let file = Arc::clone(me.file.as_file());
             let location = me.location;
-            let native = NativeOperation::new((file, buf), me.operation.clone());
+            let native = (file, buf, me.receipt.as_ref().unwrap().clone());
             spawn_blocking(move || {
-                native.run(|(file, buf)| {
+                let (file, buf, receipt) = &mut { native };
+                receipt.run(|| {
                     #[cfg(test)]
                     super::lifecycle_tests::native_work_gate(match location {
                         WriteLocation::End => super::lifecycle_tests::NativeWorkSite::Append,
@@ -610,6 +814,8 @@ impl<D> StreamConsumer<D> for WriteStreamConsumer {
             // this still waits for the actual completion of the spawned task,
             // which won't actually happen if it's already executing.
             Poll::Pending if finish => {
+                // This cancels one chunk, not the stream session. A queued task
+                // still leaves the operation available for a later chunk.
                 task.abort();
                 ready!(Pin::new(task).poll(cx))
             }
@@ -624,7 +830,7 @@ impl<D> StreamConsumer<D> for WriteStreamConsumer {
                 Poll::Ready(Ok(self.complete_write(n)))
             }
             Ok(Err(err)) => {
-                self.close(Err(err.into()));
+                self.close(Err(err));
                 Poll::Ready(Ok(StreamResult::Dropped))
             }
             Err(err) => {
@@ -640,8 +846,17 @@ impl<D> StreamConsumer<D> for WriteStreamConsumer {
 
 impl Drop for WriteStreamConsumer {
     fn drop(&mut self) {
-        if self.result.is_some() {
-            self.close(Ok(()))
+        if let Some(task) = &self.task {
+            self.receipt.as_ref().unwrap().close_stream();
+            task.abort();
+        } else if self
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.owner_cancelled())
+        {
+            self.receipt.as_ref().unwrap().close_stream();
+        } else {
+            self.close(Ok(()));
         }
     }
 }
@@ -716,8 +931,7 @@ impl<U> types::HostDescriptorWithStore<U> for WasiFilesystem {
             ReadStreamProducer {
                 file,
                 offset,
-                result: Some(result_tx),
-                operation,
+                receipt: Some(StreamReceipt::new(result_tx, operation)),
                 task: None,
             },
         );
@@ -1147,7 +1361,7 @@ mod tests {
     use super::*;
     use crate::filesystem::{FilesystemOperationError, FsPerms, OpenMode, WasiFilesystemCtx};
     use crate::p3::filesystem::lifecycle_tests::{InstalledGate, NativeWorkSite, TEST_LOCK};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use wasmtime::component::{Access, ResourceTable};
     use wasmtime::{AsContextMut, Config, Engine, Store};
@@ -1173,6 +1387,69 @@ mod tests {
     struct CountDrop {
         count: Arc<AtomicUsize>,
         dropped: mpsc::Sender<()>,
+    }
+
+    struct TestStreamOwner {
+        open: Arc<AtomicBool>,
+        entries: Arc<AtomicUsize>,
+        abandoned_errors: Arc<AtomicUsize>,
+    }
+
+    impl crate::filesystem::FilesystemStreamOwner for TestStreamOwner {
+        fn is_cancelled(&self) -> bool {
+            !self.open.load(Ordering::SeqCst)
+        }
+
+        fn try_enter(&self) -> bool {
+            let open = self.open.load(Ordering::SeqCst);
+            if open {
+                self.entries.fetch_add(1, Ordering::SeqCst);
+            }
+            open
+        }
+
+        fn abandoned_error(&self, _: &str) {
+            self.abandoned_errors.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct DropStreamOwner(Arc<AtomicUsize>);
+
+    impl crate::filesystem::FilesystemStreamOwner for DropStreamOwner {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+
+        fn try_enter(&self) -> bool {
+            true
+        }
+
+        fn abandoned_error(&self, _: &str) {}
+    }
+
+    impl Drop for DropStreamOwner {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn test_stream_operation(
+        open: bool,
+    ) -> (
+        FilesystemOperation,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let open = Arc::new(AtomicBool::new(open));
+        let entries = Arc::new(AtomicUsize::new(0));
+        let abandoned_errors = Arc::new(AtomicUsize::new(0));
+        let operation = FilesystemOperation::with_stream_owner(TestStreamOwner {
+            open: open.clone(),
+            entries: entries.clone(),
+            abandoned_errors: abandoned_errors.clone(),
+        });
+        (operation, open, entries, abandoned_errors)
     }
 
     impl Drop for CountDrop {
@@ -1296,8 +1573,7 @@ mod tests {
             let mut producer = ReadStreamProducer {
                 file,
                 offset: u64::MAX,
-                result: Some(result_tx),
-                operation: token,
+                receipt: Some(StreamReceipt::new(result_tx, token)),
                 task: None,
             };
             if overflow {
@@ -1351,11 +1627,13 @@ mod tests {
                 false,
             ),
             offset: u64::MAX,
-            result: Some(result_tx),
-            operation: Some(FilesystemOperation::new(CountDrop {
-                count: count.clone(),
-                dropped: dropped_tx,
-            })),
+            receipt: Some(StreamReceipt::new(
+                result_tx,
+                Some(FilesystemOperation::new(CountDrop {
+                    count: count.clone(),
+                    dropped: dropped_tx,
+                })),
+            )),
             task: None,
         };
 
@@ -1369,6 +1647,167 @@ mod tests {
         // second time.
         drop(producer);
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn closed_stream_owner_withdraws_chunk_before_native_entry() {
+        let (operation, _, entries, abandoned_errors) = test_stream_operation(false);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        let receipt = StreamReceipt::new(result_tx, Some(operation));
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_body = called.clone();
+
+        assert!(matches!(
+            receipt.run(|| {
+                called_by_body.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+            Err(ErrorCode::Interrupted)
+        ));
+        drop(receipt);
+
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(entries.load(Ordering::SeqCst), 0);
+        assert_eq!(abandoned_errors.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            result_rx.try_recv(),
+            Ok(Err(ErrorCode::Interrupted))
+        ));
+    }
+
+    #[test]
+    fn unpolled_stream_with_closed_owner_reports_interruption() {
+        let file = || {
+            File::new(
+                tempfile::tempfile().unwrap(),
+                FsPerms::ReadWrite,
+                OpenMode::READ | OpenMode::WRITE,
+                false,
+            )
+        };
+
+        let (operation, _, entries, _) = test_stream_operation(false);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        drop(ReadStreamProducer {
+            file: file(),
+            offset: 0,
+            receipt: Some(StreamReceipt::new(result_tx, Some(operation))),
+            task: None,
+        });
+        assert_eq!(entries.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            result_rx.try_recv(),
+            Ok(Err(ErrorCode::Interrupted))
+        ));
+
+        for append in [false, true] {
+            let (operation, _, entries, _) = test_stream_operation(false);
+            let (result_tx, mut result_rx) = oneshot::channel();
+            let consumer = if append {
+                WriteStreamConsumer::new_append(file(), result_tx, Some(operation))
+            } else {
+                WriteStreamConsumer::new_at(file(), 0, result_tx, Some(operation))
+            };
+            drop(consumer);
+            assert_eq!(entries.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                result_rx.try_recv(),
+                Ok(Err(ErrorCode::Interrupted))
+            ));
+        }
+    }
+
+    #[test]
+    fn queued_cancellation_releases_owner_before_backend_capture_drops() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let operation = FilesystemOperation::with_stream_owner(DropStreamOwner(drops.clone()));
+        let (result_tx, _) = oneshot::channel();
+        let stream_receipt = StreamReceipt::new(result_tx, Some(operation));
+        let queued_backend_receipt = stream_receipt.clone();
+
+        stream_receipt.close_stream();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        drop(stream_receipt);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(queued_backend_receipt);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn entered_chunk_settles_late_success_and_failure_after_stream_drop() {
+        for initiating_owner_closes in [false, true] {
+            for close_before_settle in [false, true] {
+                for fail in [false, true] {
+                    let (operation, open, entries, abandoned_errors) = test_stream_operation(true);
+                    let (result_tx, mut result_rx) = oneshot::channel();
+                    let stream_receipt = StreamReceipt::new(result_tx, Some(operation));
+                    let backend_receipt = stream_receipt.clone();
+                    let (started_tx, started_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let backend = std::thread::spawn(move || {
+                        let result = backend_receipt.run(|| {
+                            started_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            if fail {
+                                Err(io::Error::other("injected late native failure"))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        drop(backend_receipt);
+                        result
+                    });
+                    started_rx.recv().unwrap();
+                    if initiating_owner_closes {
+                        open.store(false, Ordering::SeqCst);
+                    }
+                    let result = if close_before_settle {
+                        stream_receipt.close_stream();
+                        drop(stream_receipt);
+                        release_tx.send(()).unwrap();
+                        backend.join().unwrap()
+                    } else {
+                        release_tx.send(()).unwrap();
+                        let result = backend.join().unwrap();
+                        stream_receipt.close_stream();
+                        drop(stream_receipt);
+                        result
+                    };
+
+                    assert_eq!(entries.load(Ordering::SeqCst), 1);
+                    if fail {
+                        assert!(matches!(result, Err(ErrorCode::Io)));
+                        assert_eq!(
+                            abandoned_errors.load(Ordering::SeqCst),
+                            usize::from(initiating_owner_closes)
+                        );
+                        assert!(matches!(result_rx.try_recv(), Ok(Err(ErrorCode::Io))));
+                    } else {
+                        assert!(result.is_ok());
+                        assert_eq!(abandoned_errors.load(Ordering::SeqCst), 0);
+                        assert!(matches!(result_rx.try_recv(), Ok(Ok(()))));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closed_status_reports_late_native_failure_once() {
+        let (operation, _, entries, abandoned_errors) = test_stream_operation(true);
+        let (result_tx, result_rx) = oneshot::channel();
+        drop(result_rx);
+        let receipt = StreamReceipt::new(result_tx, Some(operation));
+
+        assert!(matches!(
+            receipt.run(|| Err::<(), _>(io::Error::other("injected native failure"))),
+            Err(ErrorCode::Io)
+        ));
+        assert_eq!(entries.load(Ordering::SeqCst), 1);
+        assert_eq!(abandoned_errors.load(Ordering::SeqCst), 1);
+        drop(receipt);
+        assert_eq!(abandoned_errors.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
