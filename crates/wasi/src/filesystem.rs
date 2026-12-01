@@ -86,7 +86,9 @@ pub trait FilesystemStreamOwner: Send + Sync {
 }
 
 #[cfg(feature = "p3")]
-struct LifetimeOnly<T>(#[allow(dead_code)] Mutex<T>);
+struct LifetimeOnly<T>(
+    #[allow(dead_code, reason = "the mutex owns T until this guard drops")] Mutex<T>,
+);
 
 #[cfg(feature = "p3")]
 impl<T: Send> FilesystemStreamOwner for LifetimeOnly<T> {
