@@ -120,11 +120,7 @@ async fn two_operand_case(case: Case) {
     let descriptors = directories.each_ref().map(|dir| {
         if !matches!(case, Case::Files) {
             Descriptor::Dir(Dir::new(
-                cap_primitives::fs::open_ambient_dir(
-                    dir.path(),
-                    cap_primitives::ambient_authority(),
-                )
-                .unwrap(),
+                crate::filesystem::primitives::open_ambient_dir(dir.path()).unwrap(),
                 FsPerms::ReadWrite,
                 OpenMode::READ,
                 false,

@@ -1,5 +1,5 @@
 use crate::p3::bindings::http::types::ErrorCode;
-use crate::p3::body::{Body, BodyExt as _, GuestBody};
+use crate::p3::body::{Body, BodyExt as _, BodyKind, GuestBody};
 use crate::p3::{HttpError, HttpResult};
 use crate::{
     Error, FieldMap, RequestOptions, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
@@ -181,12 +181,16 @@ impl Request {
                 result_tx,
                 fut,
                 content_length,
-                ErrorCode::HttpRequestBodySize,
+                BodyKind::Request,
                 getter,
             )
             .map_err(HttpError::trap)?
             .boxed_unsync(),
             Body::Host { body, result_tx } => {
+                let is_forbidden = getter(store.as_context_mut().data_mut())
+                    .hooks
+                    .forbidden_header_filter();
+                let body = body.with_filtered_trailers(is_forbidden).boxed_unsync();
                 if let Some(limit) = content_length {
                     let (http_result_tx, http_result_rx) = oneshot::channel();
                     _ = result_tx.send(Box::new(async move {

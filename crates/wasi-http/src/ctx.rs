@@ -6,6 +6,7 @@ use crate::{DEFAULT_FORBIDDEN_HEADERS, Error, RequestOptions, Result};
 use bytes::Bytes;
 use http::{HeaderName, uri::Scheme};
 use http_body_util::combinators::UnsyncBoxBody;
+use std::sync::Arc;
 use wasmtime::component::{HasData, ResourceTable};
 
 /// A helper struct which implements [`HasData`] for the `wasi:http` APIs.
@@ -140,6 +141,9 @@ impl WasiHttpCtx {
     /// be larger than the literal representation of headers on the wire to
     /// account for in-memory Rust-side data structures representing the header
     /// names/values/etc.
+    ///
+    /// Independently of this limit, fields resources are limited to 4096
+    /// distinct field names.
     pub fn set_field_size_limit(&mut self, limit: usize) {
         self.field_size_limit = limit;
     }
@@ -153,6 +157,11 @@ impl Default for WasiHttpCtx {
 
 /// Convenience type definition for the bodies used in this crate.
 pub type WasiBody = UnsyncBoxBody<Bytes, Error>;
+
+/// A cloneable predicate deciding whether a header name is forbidden. This
+/// predicate needs to be executed in tasks which do not have access to the
+/// store.
+pub type ForbiddenHeaderFilter = Arc<dyn Fn(&HeaderName) -> bool + Send + Sync>;
 
 /// A trait which provides hooks into internal WASI HTTP operations.
 ///
@@ -205,7 +214,15 @@ pub type WasiBody = UnsyncBoxBody<Bytes, Error>;
 pub trait WasiHttpHooks: Send {
     /// Whether a given header should be considered forbidden and not allowed.
     fn is_forbidden_header(&mut self, name: &HeaderName) -> bool {
-        DEFAULT_FORBIDDEN_HEADERS.contains(name)
+        (self.forbidden_header_filter())(name)
+    }
+
+    /// `Self::is_forbidden_header`, but as an Arc closure. This method exists
+    /// as an alternative to is_forbidden_header in order to patch
+    /// GHSA-jxcf-8qw5-5c33, backported to an existing release as a non-breaking
+    /// change
+    fn forbidden_header_filter(&mut self) -> ForbiddenHeaderFilter {
+        Arc::new(|name| DEFAULT_FORBIDDEN_HEADERS.contains(name))
     }
 
     /// Whether a given scheme should be considered supported.

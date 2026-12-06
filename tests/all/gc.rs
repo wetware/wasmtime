@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll};
 use wasmtime::*;
+use wasmtime_test_macros::wasmtime_test;
 
 struct SetFlagOnDrop(Arc<AtomicBool>);
 
@@ -3890,5 +3891,192 @@ fn gc_during_epoch(wat: &str) -> Result<()> {
             Err(e) => panic!("iteration {i} failed: {e:?}"),
         }
     }
+    Ok(())
+}
+
+#[wasmtime_test(wasm_features(gc))]
+#[cfg_attr(miri, ignore)]
+fn ghsa_43j2_gcp4_m22g_dangling_gc_heap_base_pointer(config: &mut Config) -> Result<()> {
+    for collector in [
+        Collector::DeferredReferenceCounting,
+        Collector::Null,
+        Collector::Copying,
+    ] {
+        eprintln!("collector: {collector:?}");
+        config.collector(collector);
+
+        // Configure the GC heap as never moving so that load instructions we
+        // emit to read its base pointer are marked `readonly` and `can_move`.
+        config.gc_heap_may_move(false);
+        let engine = Engine::new(config)?;
+
+        // Even though we never construct a `GcCompiler` during Wasm-to-CLIF
+        // translation for this module, it will still access the GC heap, and we
+        // should therefore allocate the GC heap before any Wasm code starts
+        // running. Otherwise, the Wasm code can read the dangling GC heap base
+        // pointer before the GC heap is allocated, and, because the base
+        // pointer loads are marked `readonly` and `can_move`, keep that
+        // dangling base pointer around for the whole function.
+        let module = Module::new(
+            &engine,
+            r#"
+                (module
+                  (import "" "make_ref" (func $make_ref (result externref)))
+                  (func (export "run")
+                    loop
+                      call $make_ref
+                      any.convert_extern
+                      ref.cast structref    ;; Should trap on this cast.
+                      br_on_null 0
+                      unreachable
+                    end
+                  )
+                )
+            "#,
+        )?;
+
+        let mut store = Store::new(&engine, ());
+        let make_ref = Func::wrap(
+            &mut store,
+            |mut caller: Caller<'_, ()>| -> Result<Option<Rooted<ExternRef>>> {
+                Ok(Some(ExternRef::new(&mut caller, ())?))
+            },
+        );
+        let instance = Instance::new(&mut store, &module, &[make_ref.into()])?;
+        let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+
+        let err = run.call(&mut store, ()).unwrap_err();
+        assert_eq!(err.downcast::<Trap>()?, Trap::CastFailure);
+    }
+    Ok(())
+}
+
+// A GC heap that may not move can't grow beyond its reservation, even when the
+// reservation isn't a multiple of the host page size. Filling it with arrays up
+// to its end runs out of memory, and every array allocated before that point,
+// including the ones at the very end of the heap, is accessible.
+#[wasmtime_test(wasm_features(gc, function_references))]
+#[cfg_attr(miri, ignore)]
+fn unaligned_gc_heap_reservation(config: &mut Config) -> Result<()> {
+    const RESERVATION: u64 = 131071;
+
+    config.collector(Collector::DeferredReferenceCounting);
+    config.memory_reservation(RESERVATION);
+    config.memory_may_move(false);
+
+    for pooling in [false, true] {
+        let mut config = config.clone();
+        if pooling {
+            let mut pool = crate::small_pool_config();
+            pool.table_elements(10000)
+                .max_memory_size(usize::try_from(RESERVATION).unwrap());
+            config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+        }
+        let engine = Engine::new(&config)?;
+        let mut store = Store::new(&engine, ());
+
+        let module = Module::new(
+            &engine,
+            r#"
+                (module
+                    (type $a (array (mut i8)))
+                    (table $t 10000 (ref null $a))
+                    (global $g (mut (ref null $a)) (ref.null $a))
+
+                    ;; Allocates one $pad-byte array, then $n arrays of $len
+                    ;; bytes that are kept alive in a table, writing and reading
+                    ;; the last element of each.
+                    (func (export "run") (param $n i32) (param $len i32) (param $pad i32) (result i32)
+                        (local $i i32) (local $r (ref null $a))
+                        (global.set $g (array.new_default $a (local.get $pad)))
+                        (loop $l
+                            (local.set $r (array.new_default $a (local.get $len)))
+                            (table.set $t (local.get $i) (local.get $r))
+                            (array.set $a (local.get $r)
+                                (i32.sub (local.get $len) (i32.const 1))
+                                (i32.const 7))
+                            (if (i32.ne (array.get_u $a (local.get $r)
+                                            (i32.sub (local.get $len) (i32.const 1)))
+                                        (i32.const 7))
+                                (then (unreachable)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br_if $l (i32.lt_u (local.get $i) (local.get $n))))
+                        (local.get $i))
+                )
+            "#,
+        )?;
+        let instance = Instance::new(&mut store, &module, &[])?;
+        let run = instance.get_typed_func::<(u32, u32, u32), u32>(&mut store, "run")?;
+
+        // 4094 arrays would fill a 131072-byte heap exactly.
+        let err = run.call(&mut store, (4094, 4, 12)).unwrap_err();
+        assert!(
+            err.is::<GcHeapOutOfMemory<()>>(),
+            "pooling = {pooling}: expected GC heap OOM, got {err:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn downcast_owned_rooted_does_not_outlive_root() -> Result<()> {
+    let mut store = crate::gc_store()?;
+    let struct_ty = StructType::new(
+        store.engine(),
+        [FieldType::new(Mutability::Const, ValType::I32.into())],
+    )?;
+    let struct_pre = StructRefPre::new(&mut store, struct_ty);
+    let array_ty = ArrayType::new(
+        store.engine(),
+        FieldType::new(Mutability::Const, ValType::I32.into()),
+    );
+    let array_pre = ArrayRefPre::new(&mut store, array_ty);
+
+    let mut scope = RootScope::new(&mut store);
+
+    let s = StructRef::new(&mut scope, &struct_pre, &[Val::I32(42)])?;
+    let a = ArrayRef::new(&mut scope, &array_pre, &Val::I32(36), 1)?;
+    let any_s: OwnedRooted<AnyRef> = s.to_owned_rooted(&mut scope)?.into();
+    let any_a: OwnedRooted<AnyRef> = a.to_owned_rooted(&mut scope)?.into();
+    let eq_s: OwnedRooted<EqRef> = s.to_owned_rooted(&mut scope)?.into();
+    let eq_a: OwnedRooted<EqRef> = a.to_owned_rooted(&mut scope)?.into();
+
+    // Downcasting an `OwnedRooted` directly would produce a `Rooted` that is
+    // not actually a root (it would alias the OwnedRooted root's slot), so it
+    // must fail rather than hand out a reference that can outlive that root.
+    assert!(any_s.as_struct(&scope).is_err());
+    assert!(any_s.unwrap_struct(&scope).is_err());
+    assert!(eq_s.as_struct(&scope).is_err());
+    assert!(eq_s.unwrap_struct(&scope).is_err());
+    assert!(any_a.as_array(&scope).is_err());
+    assert!(any_a.unwrap_array(&scope).is_err());
+    assert!(eq_a.as_array(&scope).is_err());
+    assert!(eq_a.unwrap_array(&scope).is_err());
+
+    // Going through `to_rooted` first creates a real root, which works.
+    let rooted_s = any_s.to_rooted(&mut scope).unwrap_struct(&scope)?;
+    let rooted_a = eq_a.to_rooted(&mut scope).unwrap_array(&scope)?;
+    let rooted_e = any_s.to_rooted(&mut scope).unwrap_eqref(&mut scope)?;
+
+    // Drop the OwnedRooted roots, collect, and create new OwnedRooted roots
+    // that would reuse their slots.
+    drop((any_s, any_a, eq_s, eq_a));
+    scope.as_context_mut().gc(None)?;
+    let mut fillers = vec![];
+    for i in 0..16 {
+        let i31 = AnyRef::from_i31(&mut scope, I31::wrapping_u32(i));
+        fillers.push(i31.to_owned_rooted(&mut scope)?);
+    }
+
+    assert_eq!(rooted_s.field(&mut scope, 0)?.unwrap_i32(), 42);
+    assert_eq!(rooted_a.get(&mut scope, 0)?.unwrap_i32(), 36);
+    assert!(rooted_e.is_struct(&scope)?);
+    rooted_s.to_owned_rooted(&mut scope)?;
+    rooted_a.to_owned_rooted(&mut scope)?;
+    rooted_e.to_owned_rooted(&mut scope)?;
+
+    drop(fillers);
     Ok(())
 }

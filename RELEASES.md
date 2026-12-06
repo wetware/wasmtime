@@ -1,3 +1,305 @@
+## 48.0.11
+
+Released 2026-12-04.
+
+### Fixed
+
+* Panic from reusing subtask id from canceled task
+  [GHSA-5gh2-8r5m-vwxm](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5gh2-8r5m-vwxm)
+
+* Component self-instantiation with resources may lead to runtime panics
+  [GHSA-6gh3-x826-qmwh](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-6gh3-x826-qmwh)
+
+* Cranelift: various jump offsets could overflow at extreme ends of ranges
+  [GHSA-wpp4-fx5c-2pjv](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-wpp4-fx5c-2pjv)
+
+* Incorrect state on partial writes and cancellation can lead to a host-side
+  panic
+  [GHSA-f3r3-8j58-f227](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-f3r3-8j58-f227)
+
+* Cranelift spillslot offsets wrap for very large function frames
+  [GHSA-grwg-pjfq-cww7](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-grwg-pjfq-cww7)
+
+* Invalid roots returned from struct/array downcasts on
+  `OwnedRooted`/`ManuallyRooted`
+  [GHSA-5465-gf7f-ghgp](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5465-gf7f-ghgp)
+
+* Stale exit FP in resource.drop lets guest segfault host via call hooks
+  [GHSA-ww46-ggg6-p7m4](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-ww46-ggg6-p7m4)
+
+* Memory corruption when a non-exported module from a component is instantiated
+  [GHSA-m52w-cccm-qw7c](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m52w-cccm-qw7c)
+
+* Fuel amplification: Cranelift LICM can cause execution time superlinear in
+  fuel use
+  [GHSA-pv4f-cfmc-gph7](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-pv4f-cfmc-gph7)
+
+* wasi-http p2: body writes past Content-Length fail but are still sent
+  [GHSA-w2v8-7333-jx5p](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-w2v8-7333-jx5p)
+
+* Guest can panic host after a host resource destructor swallows a trap
+  [GHSA-68w3-gjjh-vrrc](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-68w3-gjjh-vrrc)
+
+* wasmtime-wasi-http: Guest setting many header names can result in host panic
+  in hyper
+  [GHSA-gwgc-gc57-mv5f](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-gwgc-gc57-mv5f)
+
+* Lists of zero-sized types consume no hostcall fuel; guest can stall host
+  [GHSA-fc7q-w4mv-833p](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-fc7q-w4mv-833p)
+
+* Wasm bulk memory operations (`memory.copy`, `memory.fill`) lack Spectre guards
+  [GHSA-2w65-gj86-pqc2](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2w65-gj86-pqc2)
+
+* Call hook error in table.grow: null in non-nullable table segfaults host
+  [GHSA-3w86-2w25-m799](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-3w86-2w25-m799)
+
+* wasi-http p3: guest body shorter than content-length can end without error
+  [GHSA-hp5q-cm98-8mcj](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hp5q-cm98-8mcj)
+
+* Stale stack limit on cross-thread re-entry allows guest to overflow stack
+  [GHSA-6f38-8qp3-g7gf](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-6f38-8qp3-g7gf)
+
+* An interrupted receive in the macOS Mach exception handler no longer aborts
+  the process.
+  [#14414](https://github.com/bytecodealliance/wasmtime/pull/14414)
+
+--------------------------------------------------------------------------------
+
+## 48.0.10
+
+Fixed 2026-11-19.
+
+### Fixed
+
+* WASI filesystem sandbox escape on Windows through a drive-prefixed path component
+  [GHSA-f2pq-268w-886c](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-f2pq-268w-886c)
+
+--------------------------------------------------------------------------------
+
+## 48.0.9
+
+Fixed 2026-11-16.
+
+### Fixed
+
+* Unbounded host memory growth via empty writes to `AsyncWriteStream` in
+  `wasmtime-wasi` has been fixed.
+  [GHSA-5m8g-xhq4-4h93](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5m8g-xhq4-4h93)
+
+* Stale GC heap base pointer in compiled code lets a Wasm guest abort the host
+  process has been fixed.
+  [GHSA-43j2-gcp4-m22g](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-43j2-gcp4-m22g)
+
+* Panic when a component cancels a stream or future copy on the wrong end has
+  been fixed.
+  [GHSA-xrvr-8678-5wp8](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-xrvr-8678-5wp8)
+
+* Panic in `Caller::get_module_export` when a host function isn't called from
+  WebAssembly as been fixed.
+  [GHSA-hj27-mpw9-ff4c](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hj27-mpw9-ff4c)
+
+* Process abort when a GC heap's reservation isn't a multiple of the page size
+  has been fixed.
+  [GHSA-wvgq-g5hf-6gm6](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-wvgq-g5hf-6gm6)
+
+* Fixed abort in Wasmtime builds without the `gc` cargo feature.
+  [GHSA-rc4p-x33f-vpr2](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-rc4p-x33f-vpr2)
+
+* Fixed abort in Wasmtime builds without the `threads` cargo feature.
+  [GHSA-2674-w29h-wqvj](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-2674-w29h-wqvj)
+
+* Empty Body Writes can result in Unbound Heap Usage with HTTP/2.
+  [GHSA-f8mm-ggr3-89wh](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-f8mm-ggr3-89wh)
+
+--------------------------------------------------------------------------------
+
+## 48.0.8
+
+Fixed 2026-10-29.
+
+### Fixed
+
+* wasi-sockets: UDP `connect` only required the address to be permitted for
+  sending *or* receiving, allowing guests to send datagrams to addresses denied
+  for `UdpSend`.
+  [GHSA-hmmr-87qq-258j](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hmmr-87qq-258j)
+
+* Cross-engine type confusion with host-created struct-types-with-supertypes
+  has been fixed.
+  [GHSA-qw58-7h65-crq2](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-qw58-7h65-crq2)
+
+* Panic with typed functions with `i31` or `nullref` arguments has been fixed.
+  [GHSA-3982-jqvv-277m](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-3982-jqvv-277m)
+
+* Unchecked memory usage in transferring borrowed resources between components
+  has been fixed.
+  [GHSA-6fr9-xmw9-5352](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-6fr9-xmw9-5352)
+
+* Fixed a possibility of content-length being invalid or not matching body
+  length in wasi-http p2.
+  [GHSA-h4wp-g4x3-7398](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-h4wp-g4x3-7398)
+
+* Compiling a module with more than ~32k data segments with copy-on-write
+  memory initialization disabled no longer panics with `MemFlagsSetOverflow`.
+  [#15050](https://github.com/bytecodealliance/wasmtime/pull/15050)
+
+--------------------------------------------------------------------------------
+
+## 48.0.7
+
+Released 2026-10-19.
+
+### Fixed
+
+* wasi-http: Guests can add conflicting content lengths to messages
+  [GHSA-r8xh-cgf7-392j](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-r8xh-cgf7-392j)
+* wasi-http p3: forwarded trailers aren't checked against `is_forbidden_header` hook
+  [GHSA-jxcf-8qw5-5c33](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-jxcf-8qw5-5c33)
+* wasi-http p3: Guests can set incorrect content-length for spliced response bodies
+  [GHSA-9prg-84vf-g5fc](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-9prg-84vf-g5fc)
+* Cranelift backend on aarch64 can jump to incorrect target on large Wasm `br_table` instruction
+  [GHSA-mghf-wjfp-p5xm](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-mghf-wjfp-p5xm)
+* Update rustls to 0.23.46
+  [#14768](https://github.com/bytecodealliance/wasmtime/pull/14768)
+*  Panic lowering a host-created component model stream into a guest that expects a different payload type.
+  [GHSA-9pvw-hwfg-92h5](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-9pvw-hwfg-92h5)
+
+--------------------------------------------------------------------------------
+
+## 48.0.6
+
+Released 2026-10-14.
+
+### Fixed
+
+* Out-of-bounds zero-length stream writes can panic.
+  [GHSA-93g3-36p8-x2gc](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-93g3-36p8-x2gc)
+
+* Host panic when component `call_async` is cancelled under some conditions.
+  [GHSA-3r89-v5mq-j5xf](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-3r89-v5mq-j5xf)
+
+* Panic on erroneous call-to-host from guest realloc call.
+  [GHSA-7v24-42x9-pxf7](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-7v24-42x9-pxf7)
+
+* Yielding in a component start function can lead to a host panic.
+  [GHSA-5hhx-4wrr-3j9g](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5hhx-4wrr-3j9g)
+
+* Panic when invoking an async-lifted function via `call`.
+  [GHSA-m6w2-jwq2-cv2c](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m6w2-jwq2-cv2c)
+
+* Panic when pending calls are run after a trap.
+  [GHSA-hmwq-g22x-qjw5](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hmwq-g22x-qjw5)
+
+* Stack overflow dropping a long chain of recursive types.
+  [GHSA-wjc8-633q-pwxr](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-wjc8-633q-pwxr)
+
+* Wasmtime may not properly enforce async-entrypoint requirement.
+  [GHSA-vcg5-q8m5-8379](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-vcg5-q8m5-8379)
+
+* Panic viewing component model stream or future as the wrong type.
+  [GHSA-63h4-6cx9-pjfj](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-63h4-6cx9-pjfj)
+
+* Component-model handle tables are capped only per instance and charged to no
+  limit.
+  [GHSA-q554-3cjc-rx7p](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-q554-3cjc-rx7p)
+
+* Exception tags can cause host data structures to be unaligned.
+  [GHSA-p79w-pv2r-29qp](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-p79w-pv2r-29qp)
+
+* Filesystem sandbox escape when renaming symlinks with trailing slashes.
+  [GHSA-m9f7-9w4p-gv38](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m9f7-9w4p-gv38)
+
+* Guests can send absolute-form HTTP requests to different hosts.
+  [GHSA-5qpp-g3j2-8frx](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5qpp-g3j2-8frx)
+
+* `wasi-http`: Request with long url before query parameter crashes host.
+  [GHSA-w36r-2hch-9xp9](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-w36r-2hch-9xp9)
+
+--------------------------------------------------------------------------------
+
+## 48.0.5
+
+Released 2026-10-02.
+
+### Fixed
+
+* Fixed an issue where artifacts for 48.0.4 didn't get correctly published from
+  CI and a GitHub release for 48.0.4 wasn't made.
+  [#14494](https://github.com/bytecodealliance/wasmtime/pull/14494)
+
+--------------------------------------------------------------------------------
+
+## 48.0.4
+
+Released 2026-10-02.
+
+### Fixed
+
+* WASI preview 0 implementation of `poll_oneoff` circumvents fuel consumption.
+  [GHSA-j366-h8gg-77pm](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-j366-h8gg-77pm)
+
+* Excessive allocated memory on the host when guests don't have stdio.
+  [GHSA-gqmc-89g8-p25r](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-gqmc-89g8-p25r)
+
+* `fd_readdir` copies uninitialized struct padding into guest memory.
+  [GHSA-96f6-r43r-8c24](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-96f6-r43r-8c24)
+
+* Guest can panic host through filesystem timestamp before the epoch on wasip3.
+  [GHSA-mr2v-56j5-cmfc](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-mr2v-56j5-cmfc)
+
+* Wasmtime component async-lifted callback result count is unvalidated, causing a native stack buffer overflow.
+  [GHSA-32h6-97mm-8q3c](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-32h6-97mm-8q3c)
+
+* Mis-typed WebAssembly tag imports can lead to GC heap corruption.
+  [GHSA-cfhf-m2cr-62wj](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-cfhf-m2cr-62wj)
+
+* Wasmtime wasi:http implementation panics with a zero timeout supplied.
+  [GHSA-w4qr-p94g-mjhv](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-w4qr-p94g-mjhv)
+
+* Rooting for GC values live across `try_call` may be missing, causing GC heap corruption.
+  [GHSA-hw8m-q44c-ggrf](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hw8m-q44c-ggrf)
+
+--------------------------------------------------------------------------------
+
+## 48.0.3
+
+Released 2026-09-24.
+
+### Fixed
+
+* Do not drop fuel-spend accrued by callees of `call_ref` and callees that
+  return via exception throws.
+  [GHSA-m63x-6p34-q65x](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-m63x-6p34-q65x)
+
+* Fix fuel spend for dynamic record lifting.
+  [GHSA-jqpg-j7w6-42pr](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-jqpg-j7w6-42pr)
+
+* Fix host memory exhaustion on outgoing HTTP body write.
+  [GHSA-c9gc-w9vx-w86p](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-c9gc-w9vx-w86p)
+
+* wasmtime-wasi: Fix panic on out-of-range datetimes in WASI filesystem set-times, set-times-at.
+  [GHSA-j2g9-4prp-pf6h](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-j2g9-4prp-pf6h)
+
+--------------------------------------------------------------------------------
+
+## 48.0.2
+
+Released 2026-09-10.
+
+### Changed
+
+* Wasmtime's dependency on `cap-primitives` is now vendored within Wasmtime
+  itself.
+  [#14225](https://github.com/bytecodealliance/wasmtime/pull/14225)
+
+### Fixed
+
+* Code generated by `bindgen!` is now compatible with the latest Rust nightly by
+  default.
+  [#14307](https://github.com/bytecodealliance/wasmtime/pull/14307)
+
+--------------------------------------------------------------------------------
+
 ## 48.0.1
 
 Released 2026-08-24.

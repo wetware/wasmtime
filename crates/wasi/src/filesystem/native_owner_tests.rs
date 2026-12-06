@@ -50,8 +50,7 @@ fn idle_descriptor_clones_retain_content_without_admission() {
     for directory in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let native = if directory {
-            cap_primitives::fs::open_ambient_dir(temp.path(), cap_primitives::ambient_authority())
-                .unwrap()
+            crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap()
         } else {
             tempfile::tempfile().unwrap()
         };
@@ -103,10 +102,8 @@ async fn child_result_retains_content_through_installation_or_disposal() {
         } else {
             std::fs::write(temp.path().join("child"), b"contents").unwrap();
         }
-        let (parent, count, _, _) = owned_dir(
-            cap_primitives::fs::open_ambient_dir(temp.path(), cap_primitives::ambient_authority())
-                .unwrap(),
-        );
+        let (parent, count, _, _) =
+            owned_dir(crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap());
         let result = parent
             .open_at(
                 PathFlags::empty(),
@@ -176,13 +173,8 @@ fn completed_unpolled_open_owns_only_successful_native_results() {
             } else if kind == 2 {
                 std::fs::create_dir(temp.path().join("child")).unwrap();
             }
-            let (parent, count, _, owner) = owned_dir(
-                cap_primitives::fs::open_ambient_dir(
-                    temp.path(),
-                    cap_primitives::ambient_authority(),
-                )
-                .unwrap(),
-            );
+            let (parent, count, _, owner) =
+                owned_dir(crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap());
             let (woke_tx, woke_rx) = std::sync::mpsc::channel();
             let waker = Waker::from(Arc::new(Signal(woke_tx)));
             let mut future = Box::pin(parent.open_at(
@@ -223,12 +215,10 @@ fn preserving_directory_iterator_retains_content_after_descriptor_drop() {
     }
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("child"), b"contents").unwrap();
-    let native =
-        cap_primitives::fs::open_ambient_dir(temp.path(), cap_primitives::ambient_authority())
-            .unwrap();
+    let native = crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap();
     let (dir, content, _, _) = owned_dir(native);
     let mut entries = OwnedEntries {
-        entries: cap_primitives::fs::read_base_dir(&dir.dir).unwrap(),
+        entries: crate::filesystem::primitives::read_base_dir(&dir.dir).unwrap(),
         _descriptor: Descriptor::Dir(dir.clone()),
     };
     drop(dir);
@@ -285,11 +275,7 @@ fn content_owner_runs_after_native_file_closes() {
         for duplicate in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let native = if directory {
-                cap_primitives::fs::open_ambient_dir(
-                    temp.path(),
-                    cap_primitives::ambient_authority(),
-                )
-                .unwrap()
+                crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap()
             } else {
                 tempfile::tempfile().unwrap()
             };
@@ -379,11 +365,7 @@ fn content_owner_runs_after_native_file_closes() {
         .block_on(async {
             let temp = tempfile::tempdir().unwrap();
             std::fs::write(temp.path().join("child"), b"contents").unwrap();
-            let native = cap_primitives::fs::open_ambient_dir(
-                temp.path(),
-                cap_primitives::ambient_authority(),
-            )
-            .unwrap();
+            let native = crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap();
             let fd = Arc::new(AtomicI32::new(native.as_raw_fd()));
             let closed = Arc::new(AtomicBool::new(false));
             let owner = Arc::new(Mutex::new(Check {

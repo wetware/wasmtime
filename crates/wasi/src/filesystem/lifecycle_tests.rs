@@ -319,8 +319,7 @@ fn failed_open_releases_before_future_is_polled_again() {
         let temp = tempfile::tempdir().unwrap();
         let (file, counts, released) = tracked_file();
         let mut dir = Dir::new(
-            cap_primitives::fs::open_ambient_dir(temp.path(), cap_primitives::ambient_authority())
-                .unwrap(),
+            crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap(),
             FsPerms::ReadWrite,
             OpenMode::READ,
             false,
@@ -377,8 +376,7 @@ async fn failed_open_installation_disposes_native_result_before_owner() {
     let released = Arc::new(AtomicBool::new(false));
     let disposed = Arc::new(AtomicBool::new(false));
     let mut dir = Dir::new(
-        cap_primitives::fs::open_ambient_dir(temp.path(), cap_primitives::ambient_authority())
-            .unwrap(),
+        crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap(),
         FsPerms::ReadWrite,
         OpenMode::READ,
         false,

@@ -70,7 +70,7 @@ impl WasiFilesystemCtxView<'_> {
                 // within this `block` call, rather than delay calculating the metadata
                 // for entries when they're demanded later in the iterator chain.
                 Ok::<_, std::io::Error>(
-                    cap_primitives::fs::read_base_dir(d)?
+                    crate::filesystem::primitives::read_base_dir(d)?
                         .map(|entry| {
                             let entry = entry?;
                             let meta = entry.metadata()?;
@@ -736,13 +736,21 @@ impl From<std::num::TryFromIntError> for ErrorCode {
     }
 }
 
-fn descriptortype_from(ft: cap_primitives::fs::FileType) -> types::DescriptorType {
+fn descriptortype_from(ft: crate::filesystem::primitives::FileType) -> types::DescriptorType {
     crate::filesystem::DescriptorType::from(ft).into()
 }
 
 fn systemtime_from(t: wall_clock::Datetime) -> Result<std::time::SystemTime, ErrorCode> {
+    // Catch nanoseconds-into-seconds Overflow error explicitly:
+    // unfortunately, Duration::new panics when input overflows
+    let duration = core::time::Duration::new(
+        t.seconds
+            .checked_add(u64::from(t.nanoseconds / 1_000_000_000))
+            .ok_or(ErrorCode::Overflow)?,
+        t.nanoseconds % 1_000_000_000,
+    );
     std::time::SystemTime::UNIX_EPOCH
-        .checked_add(core::time::Duration::new(t.seconds, t.nanoseconds))
+        .checked_add(duration)
         .ok_or(ErrorCode::Overflow)
 }
 
@@ -802,8 +810,7 @@ mod test {
 
     fn dir(path: &std::path::Path) -> Dir {
         Dir::new(
-            cap_primitives::fs::open_ambient_dir(path, cap_primitives::ambient_authority())
-                .unwrap(),
+            crate::filesystem::primitives::open_ambient_dir(path).unwrap(),
             FsPerms::ReadWrite,
             OpenMode::READ | OpenMode::WRITE,
             true,

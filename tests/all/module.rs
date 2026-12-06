@@ -266,6 +266,27 @@ fn large_add_chain_no_stack_overflow() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
+fn many_data_segments_without_cow() -> Result<()> {
+    // Without CoW initialization every data segment is initialized by the
+    // module startup function, which once gave each segment's base and
+    // length its own alias region and overflowed the function's `MemFlags`
+    // past ~32k segments.
+    let mut config = Config::new();
+    config.memory_init_cow(false);
+    let engine = Engine::new(&config)?;
+    let mut wat = String::from("(module (memory 1)\n");
+    for i in 0..40_000 {
+        wat.push_str(&format!("(data (i32.const {}) \"x\")\n", i % 65536));
+    }
+    wat.push_str(")");
+    let module = Module::new(&engine, &wat)?;
+    let mut store = Store::new(&engine, ());
+    Instance::new(&mut store, &module, &[])?;
+    Ok(())
+}
+
+#[test]
 fn compile_a_component() -> Result<()> {
     let engine = Engine::default();
     let err = Module::new(&engine, "(component)").unwrap_err();
@@ -323,6 +344,42 @@ fn cross_engine_module_exports() -> Result<()> {
     let mut store = Store::new(&a_engine, ());
     let instance = Instance::new(&mut store, &a_module, &[])?;
     assert!(instance.get_module_export(&mut store, &export).is_none());
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn caller_module_export_without_wasm_caller() -> Result<()> {
+    let engine = Engine::default();
+    let module = Module::new(
+        &engine,
+        r#"
+            (module
+                (import "host" "f" (func $f (result i32)))
+                (func (export "call-f") (result i32) (call $f))
+                (export "f" (func $f))
+                (memory (export "memory") 1)
+            )
+        "#,
+    )?;
+    let export = module.get_export_index("memory").unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let f = Func::wrap(&mut store, move |mut caller: Caller<'_, ()>| -> i32 {
+        match caller.get_module_export(&export) {
+            Some(Extern::Memory(_)) => 1,
+            Some(_) => unreachable!(),
+            None => 0,
+        }
+    });
+    let instance = Instance::new(&mut store, &module, &[f.into()])?;
+
+    let call_f = instance.get_typed_func::<(), i32>(&mut store, "call-f")?;
+    assert_eq!(call_f.call(&mut store, ())?, 1);
+
+    assert_eq!(f.typed::<(), i32>(&store)?.call(&mut store, ())?, 0);
+    let reexport = instance.get_typed_func::<(), i32>(&mut store, "f")?;
+    assert_eq!(reexport.call(&mut store, ())?, 0);
     Ok(())
 }
 
