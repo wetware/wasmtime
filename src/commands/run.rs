@@ -901,9 +901,7 @@ impl RunCommand {
     #[cfg(feature = "debug")]
     pub(crate) async fn invoke_debugger<
         T: Send + 'static,
-        F: for<'a> FnOnce(
-                &'a mut Store<T>,
-            ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+        F: FnOnce(&mut Store<T>) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>
             + Send
             + 'static,
     >(
@@ -1359,6 +1357,9 @@ impl RunCommand {
         }
         if let Some(fuel) = self.run.common.wasi.hostcall_fuel {
             store.set_hostcall_fuel(fuel);
+        }
+        if let Some(max) = self.run.common.wasi.max_component_handles {
+            store.set_max_component_handles(max);
         }
         store.data_mut().wasip1_ctx = Some(ctx);
         Ok(())

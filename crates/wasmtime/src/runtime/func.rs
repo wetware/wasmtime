@@ -717,7 +717,7 @@ impl Func {
     /// let instance = Instance::new(&mut store, &module, &[add.into()])?;
     /// let foo = instance.get_typed_func::<(i32, i32), i32>(&mut store, "foo")?;
     /// assert_eq!(foo.call(&mut store, (1, 2))?, 3);
-    /// assert!(foo.call(&mut store, (i32::max_value(), 1)).is_err());
+    /// assert!(foo.call(&mut store, (i32::MAX, 1)).is_err());
     /// # Ok(())
     /// # }
     /// ```
@@ -943,6 +943,7 @@ impl Func {
     ///   via [`Func::new`], for example.
     /// * The `store` provided is configured to require `call_async` to be used
     ///   instead, such as with epochs or fuel.
+    /// * The call is recursive from within e.g. a `call_async` invocation.
     ///
     /// Errors typically indicate that execution of WebAssembly was halted
     /// mid-way and did not complete after the error condition happened.
@@ -1004,6 +1005,7 @@ impl Func {
     ///   types and such.
     /// * Reference types like `externref` and `funcref` are valid at the
     ///   time of this call and for the `store` specified.
+    /// * The call is _not_ recursive from within e.g. a `call_async` invocation.
     ///
     /// These invariants are all upheld for you with [`Func::call`] and
     /// [`TypedFunc::call`].
@@ -1405,7 +1407,7 @@ impl Func {
     /// # use wasmtime::*;
     /// # fn foo(add_with_overflow: &Func, mut store: Store<()>) -> Result<()> {
     /// let typed = add_with_overflow.typed::<(u32, u32), (u32, i32)>(&store)?;
-    /// let (result, overflow) = typed.call(&mut store, (u32::max_value(), 2))?;
+    /// let (result, overflow) = typed.call(&mut store, (u32::MAX, 2))?;
     /// assert_eq!(result, 1);
     /// assert_eq!(overflow, 1);
     /// # Ok(())
@@ -1520,25 +1522,10 @@ impl EntryStoreContext {
     ) -> Self {
         let stack_limit;
 
-        // If this is a recursive call, e.g. our stack limit is already set, then
-        // we may be able to skip this function.
-        //
-        // For synchronous stores there's nothing else to do because all wasm calls
-        // happen synchronously and on the same stack. This means that the previous
-        // stack limit will suffice for the next recursive call.
-        //
-        // For asynchronous stores then each call happens on a separate native
-        // stack. This means that the previous stack limit is no longer relevant
-        // because we're on a separate stack.
-        if unsafe { *store.0.vm_store_context().stack_limit.get() } != usize::MAX
-            && !store.0.can_block()
-        {
-            stack_limit = None;
-        }
         // Ignore this stack pointer business on miri since we can't execute wasm
         // anyway and the concept of a stack pointer on miri is a bit nebulous
         // regardless.
-        else if cfg!(miri) {
+        if cfg!(miri) {
             stack_limit = None;
         } else {
             // When Cranelift has support for the host then we might be running native
@@ -1575,13 +1562,29 @@ impl EntryStoreContext {
             // golly it'll get nigh-infinite stack in which case the limit is 0.
             let wasm_stack_limit =
                 stack_pointer.saturating_sub(store.engine().config().max_wasm_stack);
-            let prev_stack = unsafe {
-                mem::replace(
-                    &mut *store.0.vm_store_context().stack_limit.get(),
-                    wasm_stack_limit,
-                )
-            };
-            stack_limit = Some(prev_stack);
+            let limit = store.0.vm_store_context().stack_limit.get();
+            let prev_stack = unsafe { *limit };
+
+            // If this is a recursive call, e.g. our stack limit is already set,
+            // then we may be able to keep the previous limit.
+            //
+            // Synchronous recursive calls typically happen on the same native
+            // stack, in which case the previous limit still applies.
+            //
+            // However, a host function _may_ re-enter wasm on a different stack
+            // (by sending the `Store` to another thread, or using
+            // `stacker::maybe_grow`). If the limit we've just computed is above
+            // the previous one, then we've reentered on a stack at a higher
+            // address. So we only keep the existing limit if we're in a
+            // synchronous call _and_ the limit computed from our current sp is
+            // below the previous one. If we've reentered on a stack at a lower
+            // address then we might overflow early, but that's safe.
+            if prev_stack != usize::MAX && wasm_stack_limit <= prev_stack && !store.0.can_block() {
+                stack_limit = None;
+            } else {
+                unsafe { *limit = wasm_stack_limit };
+                stack_limit = Some(prev_stack);
+            }
         }
 
         unsafe {

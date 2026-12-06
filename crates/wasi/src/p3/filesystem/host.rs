@@ -151,16 +151,28 @@ where
 }
 
 fn systemtime_from(t: system_clock::Instant) -> Result<std::time::SystemTime, ErrorCode> {
-    if let Ok(seconds) = t.seconds.try_into() {
+    if let Ok(seconds) = <i64 as TryInto<u64>>::try_into(t.seconds) {
+        // Catch nanoseconds-into-seconds Overflow error explicitly:
+        // unfortunately, Duration::new panics when input overflows
+        let duration = core::time::Duration::new(
+            seconds
+                .checked_add(u64::from(t.nanoseconds / 1_000_000_000))
+                .ok_or(ErrorCode::Overflow)?,
+            t.nanoseconds % 1_000_000_000,
+        );
         std::time::SystemTime::UNIX_EPOCH
-            .checked_add(core::time::Duration::new(seconds, t.nanoseconds))
+            .checked_add(duration)
             .ok_or(ErrorCode::Overflow)
     } else {
+        let duration = core::time::Duration::new(
+            t.seconds
+                .unsigned_abs()
+                .checked_add(u64::from(t.nanoseconds / 1_000_000_000))
+                .ok_or(ErrorCode::Overflow)?,
+            t.nanoseconds % 1_000_000_000,
+        );
         std::time::SystemTime::UNIX_EPOCH
-            .checked_sub(core::time::Duration::new(
-                t.seconds.unsigned_abs(),
-                t.nanoseconds,
-            ))
+            .checked_sub(duration)
             .ok_or(ErrorCode::Overflow)
     }
 }
@@ -525,7 +537,7 @@ impl<D> StreamProducer<D> for ReadStreamProducer {
 }
 
 fn map_dir_entry(
-    entry: std::io::Result<cap_primitives::fs::DirEntry>,
+    entry: std::io::Result<crate::filesystem::primitives::DirEntry>,
 ) -> Result<Option<DirectoryEntry>, ErrorCode> {
     match entry {
         Ok(entry) => {
@@ -578,7 +590,7 @@ impl ReadDirStream {
                     super::lifecycle_tests::native_work_gate(
                         super::lifecycle_tests::NativeWorkSite::ReadDirectory,
                     );
-                    let entries = cap_primitives::fs::read_base_dir(dir)?;
+                    let entries = crate::filesystem::primitives::read_base_dir(dir)?;
                     for entry in entries {
                         if let Some(entry) = map_dir_entry(entry)? {
                             if let Err(_) = tx.blocking_send(entry) {
@@ -1124,7 +1136,7 @@ impl<U> types::HostDescriptorWithStore<U> for WasiFilesystem {
             super::lifecycle_tests::native_work_gate(
                 super::lifecycle_tests::NativeWorkSite::ReadDirectory,
             );
-            let readdir = match cap_primitives::fs::read_base_dir(&dir) {
+            let readdir = match crate::filesystem::primitives::read_base_dir(&dir) {
                 Ok(readdir) => readdir,
                 Err(err) => {
                     let err = ErrorCode::from(err);
@@ -1517,11 +1529,7 @@ mod tests {
             let content = Arc::new(AtomicUsize::new(0));
             let admissions = Arc::new(AtomicUsize::new(0));
             let file = owned_file(content.clone(), admissions.clone());
-            let native = cap_primitives::fs::open_ambient_dir(
-                temp.path(),
-                cap_primitives::ambient_authority(),
-            )
-            .unwrap();
+            let native = crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap();
             let mut dir = Dir::new(native, FsPerms::ReadOnly, OpenMode::READ, true);
             dir.operation_hook = file.operation_hook;
             let mut table = ResourceTable::new();
@@ -1823,9 +1831,7 @@ mod tests {
             count: content.clone(),
             dropped: content_tx,
         });
-        let native =
-            cap_primitives::fs::open_ambient_dir(temp.path(), cap_primitives::ambient_authority())
-                .unwrap();
+        let native = crate::filesystem::primitives::open_ambient_dir(temp.path()).unwrap();
         let mut dir = Dir::new(native, FsPerms::ReadOnly, OpenMode::READ, false);
         let admission_count = admissions.clone();
         dir.operation_hook = Some(Arc::new(move || {
@@ -1863,13 +1869,8 @@ mod tests {
         let _lock = TEST_LOCK.lock().await;
         let gate = InstalledGate::new(NativeWorkSite::ReadDirectory, 1);
         let directory = tempfile::tempdir().unwrap();
-        let dir = Arc::new(
-            cap_primitives::fs::open_ambient_dir(
-                directory.path(),
-                cap_primitives::ambient_authority(),
-            )
-            .unwrap(),
-        );
+        let dir =
+            Arc::new(crate::filesystem::primitives::open_ambient_dir(directory.path()).unwrap());
         let count = Arc::new(AtomicUsize::new(0));
         let (dropped_tx, dropped_rx) = mpsc::channel();
         let operation = FilesystemOperation::new(CountDrop {
@@ -1946,11 +1947,7 @@ mod tests {
         let gate = InstalledGate::new_panicking(NativeWorkSite::ReadDirectory);
         let directory = tempfile::tempdir().unwrap();
         let descriptor = Descriptor::Dir(Dir::new(
-            cap_primitives::fs::open_ambient_dir(
-                directory.path(),
-                cap_primitives::ambient_authority(),
-            )
-            .unwrap(),
+            crate::filesystem::primitives::open_ambient_dir(directory.path()).unwrap(),
             FsPerms::ReadOnly,
             OpenMode::READ,
             true,
